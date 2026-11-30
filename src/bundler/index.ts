@@ -297,7 +297,8 @@ export interface BundlerOpts {
   keepFailedComponents?: boolean
   /** `false` : le build ne retire aucun fichier du dossier de sortie — ni l'ancienne empreinte d'une sortie remplacée, ni un
    *  orphelin (`pruneOrphans()`). Défaut `true` : il ne retire que ce qu'un build de ce constructeur a écrit, tel que le
-   *  registre `.mjs-outputs.json` le consigne, jamais un fichier sur la seule forme de son nom. */
+   *  registre `.mjs-outputs.json` le consigne, jamais un fichier sur la seule forme de son nom ; dans `node/`, la sortie d'une
+   *  classe retirée des sources qu'une version d'avant a écrite sans la noter se reconnaît en plus à sa première ligne. */
   prune?: boolean
   /** `true` (`mjs build --cache`) : ce que la construction compile est gardé dans `<projet>/node_modules/.cache/mjs/build/`, et la
    *  suivante ne recompile que les fichiers changés (cf. Bundler.loadDiskCache). En production aussi : un fichier repris garde les noms
@@ -2857,6 +2858,9 @@ export class Bundler {
   /** feuilles `<module>.<nom>.css` que CE compile() a écrites pour un `<style name>` (cf. writeLayoutCss) : notées au registre des
    *  sorties, la purge retire les feuilles notées qui n'y sont pas — vidée en tête de chaque compile() */
   private layoutStylesWritten = new Map<string, string>() // nom → empreinte du contenu écrit (cf. outputs.sheetDigest)
+  /** sorties pour Node des classes (`node/<Classe>.js`, par leur nom `<Classe>.js`) que CE compile() a écrites, remises du cache ou
+   *  gardées telles quelles (cf. noteNodeClass) : notées au registre des sorties — vidée en tête de chaque compile() */
+  private nodeClassesWritten = new Set<string>()
   /** sorties à nom fixe refusées par CE compile() (fichier de l'auteur, cf. authorFileReject) : chemin → erreur */
   private authorRefusals = new Map<string, Error>()
 
@@ -3553,6 +3557,8 @@ export class Bundler {
     const target = this.nodeClassPath(file)
     const kept   = join(this.diskCacheDir, 'files', this.keptNodeClassName(file, entry.nodeClass))
     outputs.DeliveredFiles.note(this.outputDir, target)
+    // noté au registre des sorties, remis ou déjà le bon
+    this.noteNodeClass(file)
     if (!existsSync(kept) || (existsSync(target) && contentDigest(readFileSync(target)) === entry.nodeClass)) return
     mkdirSync(dirname(target), { recursive: true })
     copyFileSync(kept, target)
@@ -3932,6 +3938,7 @@ export class Bundler {
     this.cachedAssetNames   = new Set()
     this.pendingLayoutWrites = []
     this.layoutStylesWritten = new Map()
+    this.nodeClassesWritten  = new Set()
     this.authorRefusals     = new Map()
     this.i18nWritten        = new Map()
     this.frameworkAssets    = new Map()
@@ -9287,6 +9294,8 @@ export class Bundler {
       const expectedHash = this.hashWithDeps(src, [...(cached.importedModules ?? []), ...(cached.typesDeps ?? [])])
       // classe : son module côté serveur (`node/<Classe>.js`, nom fixe) doit pouvoir être servi (cf. nodeClassServable)
       if (cached.hash === expectedHash && this.cachedUnitStillOnDisk(filePath, cached) && (!isClassFile(filePath) || this.nodeClassServable(filePath, cached))) {
+        // classe : son module côté serveur, gardé en place (ou remis par restoreOwned), reste noté au registre des sorties
+        if (isClassFile(filePath)) this.noteNodeClass(filePath)
         // Cache hit CANDIDAT : réinjecte les animations détectées pour ce module — même
         // hygiène que _compileMjsInner (cf. son commentaire ci-dessus) : sinon
         // un module autonome inchangé disparaît du Set partagé `usedAnimations`
@@ -9464,6 +9473,7 @@ export class Bundler {
       mkdirSync(join(this.outputDir, 'node'), { recursive: true })
       writeFileSync(this.nodeClassPath(filePath), nodeClass)
       outputs.DeliveredFiles.note(this.outputDir, this.nodeClassPath(filePath))
+      this.noteNodeClass(filePath)
     }
     // module (fichier .civet ou .coffee, fichier d'un magasin compris ; le `<script module>` d'un composant de même, transpiler/index.ts) : ses reffets de premier niveau lui appartiennent — ils naissent
     // pendant que le fichier s'exécute, entre ces deux appels (mjs_effect.ts), vivent avec la page, et les clés `$$x` qu'ils lisent sont relevées
@@ -9682,6 +9692,12 @@ export class Bundler {
 
   private nodeClassPath(file: string): string {
     return join(this.outputDir, 'node', `${classNameOf(file)}.js`)
+  }
+
+  // module côté serveur d'une classe écrit, remis du cache ou gardé tel quel par ce compile() : noté au registre des sorties (clé
+  // `nodeClasses`, cf. outputs.serializeOutputsRegistry) ; la purge retire celui d'une classe qui a quitté les sources
+  private noteNodeClass(file: string): void {
+    this.nodeClassesWritten.add(`${classNameOf(file)}.js`)
   }
 
   // module côté serveur d'une classe gardé sous `files/` du cache sur disque : son nom porte l'empreinte de son contenu (le nom de sa

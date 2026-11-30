@@ -3,10 +3,11 @@
 // fonctions sorties de la classe Bundler, qui garde ses méthodes (mêmes noms, mêmes signatures) et leur passe l'instance : un membre
 // privé de la classe s'y lit `bundler['nom']`, et tout appel de méthode passe par l'instance, comme avant la découpe
 import { createHash } from 'node:crypto'
-import { existsSync, writeFileSync, renameSync, unlinkSync, readdirSync, readFileSync, mkdirSync, statSync, realpathSync, lstatSync, chmodSync, type Stats } from 'node:fs'
+import { existsSync, writeFileSync, renameSync, unlinkSync, readdirSync, readFileSync, mkdirSync, statSync, realpathSync, lstatSync, chmodSync, type Dirent, type Stats } from 'node:fs'
 import { dirname, basename, join, extname, resolve } from 'node:path'
 import { t } from '../messages/index.js'
 import { recordedSheets, staleRenderSheets } from '../server/render-outputs.js'
+import { NODE_CLASS_HEAD } from './class-files.js'
 import { pathInDir, rejectManifestPath } from './config.js'
 import type { Bundler, CacheEntry } from './index.js'
 
@@ -29,6 +30,8 @@ const BUNDLE_NEIGHBOR_RE = /^[^/\\\0.][^/\\\0]*\.js(?:\.map)?$/
 export const sheetDigest = (content: string | Buffer): string => createHash('sha256').update(content).digest('hex')
 // nom d'une feuille de variante au registre (`<module>.<nom>.css`, cf. layoutStylesNoted) : un nom simple, jamais un chemin ni un fichier caché
 const LAYOUT_STYLE_RE = /^[^/\\\0.][^/\\\0]*\.css$/
+// nom d'une sortie pour Node d'une classe dans `node/` (`<Classe>.js`) : la forme d'un nom de classe (cf. class-files.collectClasses)
+const NODE_CLASS_FILE_RE = /^[A-Z][A-Za-z0-9_]*\.js$/
 
 /**
  * Les fichiers que des builds ont écrits à côté de `manifestPath` quand le fichier unique est coupé en morceaux (module chargé
@@ -497,6 +500,18 @@ export function layoutStylesNoted(bundler: Bundler): Map<string, string> {
   return noted
 }
 
+/** `nodeClasses` du registre : les sorties pour Node des classes (`node/<Classe>.js`, par leur nom `<Classe>.js`) que des builds ont
+ *  écrites, noms de cette forme seulement (vide si registre absent ou illisible) */
+function nodeClassesNoted(bundler: Bundler): Set<string> {
+  try {
+    const prev = JSON.parse(readFileSync(bundler['outputsRegistryPath'](), 'utf-8'))
+    return new Set(Array.isArray(prev?.nodeClasses) ? prev.nodeClasses.filter((n: unknown): n is string => typeof n === 'string' && NODE_CLASS_FILE_RE.test(n)) : [])
+  }
+  catch {
+    return new Set()
+  }
+}
+
 // writesToSources() : le dossier de sortie ou le manifeste sont dans le dossier des sources. Les sorties à nom fixe y côtoient
 // les fichiers de l'auteur : elles portent la marque des fichiers produits, et seul un fichier qui la porte est remplacé
 // (cf. isBuildOutput). Hors de ce cas, aucune marque
@@ -601,9 +616,10 @@ export function i18nInPlaceReject(bundler: Bundler): Error | null {
   return null
 }
 
-/** Forme écrite de `.mjs-outputs.json` : `extensions` toujours, `i18nFragments` (langue → noms) seulement s'il y en a. */
+/** Forme écrite de `.mjs-outputs.json` : `extensions` toujours ; chaque autre clé seulement si sa liste n'est pas vide (`files`, `chunks`,
+ *  `ssrStyles`, `layoutStyles`, `nodeClasses` : sorties pour Node des classes, `i18nFragments` : langue → noms). */
 export function serializeOutputsRegistry(bundler: Bundler, known: Set<string>, fragments: Map<string, Set<string>>, files: Set<string> = new Set(), chunks: Set<string> = new Set()): string {
-  const body: { extensions: string[], i18nFragments?: Record<string, string[]>, files?: string[], chunks?: string[], ssrStyles?: string[], layoutStyles?: Record<string, string> } = { extensions: [...known].sort() }
+  const body: { extensions: string[], i18nFragments?: Record<string, string[]>, files?: string[], chunks?: string[], ssrStyles?: string[], layoutStyles?: Record<string, string>, nodeClasses?: string[] } = { extensions: [...known].sort() }
   if (files.size > 0) body.files = [...files].sort()
   // fichiers écrits à côté du manifeste quand le fichier unique est coupé en morceaux : la seule liste de ceux que le build peut retirer ou que les serveurs servent
   if (chunks.size > 0) body.chunks = [...chunks].sort()
@@ -614,6 +630,9 @@ export function serializeOutputsRegistry(bundler: Bundler, known: Set<string>, f
   const variants = new Map([...layoutStylesNoted(bundler), ...bundler['layoutStylesWritten']])
   const kept     = [...variants.keys()].filter(f => existsSync(join(bundler.outputDir, f))).sort()
   if (kept.length > 0) body.layoutStyles = Object.fromEntries(kept.map(f => [f, variants.get(f)!]))
+  // sorties pour Node des classes (`node/<Classe>.js`, cf. Bundler.noteNodeClass) : celles d'avant qui existent encore + celles de ce build — la purge retire celle d'une classe qui a quitté les sources (cf. pruneNodeClasses)
+  const nodeClasses = [...new Set([...nodeClassesNoted(bundler), ...bundler['nodeClassesWritten']])].filter(f => NODE_CLASS_FILE_RE.test(f) && existsSync(join(bundler.outputDir, 'node', f))).sort()
+  if (nodeClasses.length > 0) body.nodeClasses = nodeClasses
   const langs = [...fragments.keys()].filter(l => fragments.get(l)!.size > 0).sort()
   if (langs.length > 0) {
     body.i18nFragments = {}
@@ -681,13 +700,60 @@ function pruneLayoutStyles(bundler: Bundler, removed: string[], failed: string[]
   }
 }
 
+// pruneNodeClasses() : retire de `node/` la sortie pour Node d'une classe qui a quitté les sources (`node/<Classe>.js`, nom fixe, cf.
+// class-files.nodeClassSource). Seul part un fichier ordinaire posé directement dans `node/` (jamais un dossier, un lien symbolique ni un
+// fichier plus profond), au nom de la forme d'une classe, qui n'est pas une classe de ce build (cf. Bundler.compileClassFiles), et que la
+// construction a écrit : le registre le consigne (clé `nodeClasses`), ou sa première ligne est celle de la construction (NODE_CLASS_HEAD)
+// — la copie laissée par une version qui ne notait pas ces fichiers ; un fichier de l'auteur qui commence par cette ligne, sous le nom
+// d'une classe absente du projet, part aussi. Tout autre fichier de `node/` reste, le dossier aussi, même vide ; un `node/` qui est
+// lui-même un lien symbolique n'est pas purgé (ses fichiers sont ceux d'un autre dossier). L'appelant réécrit ensuite le registre, qui
+// ne cite plus que les fichiers restés
+function pruneNodeClasses(bundler: Bundler, removed: string[], failed: string[]): void {
+  const dir = join(bundler.outputDir, 'node')
+  let entries: Dirent[]
+  try {
+    // `node/` lien symbolique vers un autre dossier : rien n'y est retiré
+    if (!lstatSync(dir).isDirectory()) return
+    entries = readdirSync(dir, { withFileTypes: true })
+  }
+  catch {
+    return // pas de dossier `node/` : aucune classe n'a encore été construite ici
+  }
+  const noted = nodeClassesNoted(bundler)
+  // première ligne (fin `\r` retirée) celle de la sortie pour Node d'une classe ; fichier illisible : non
+  const builtHead = (file: string): boolean => {
+    try {
+      return readFileSync(file, 'utf-8').split('\n', 1)[0].replace(/\r$/, '') === NODE_CLASS_HEAD
+    }
+    catch {
+      return false
+    }
+  }
+  for (const entry of entries) {
+    const name = entry.name
+    if (!entry.isFile() || !NODE_CLASS_FILE_RE.test(name)) continue // jamais un dossier ni un lien symbolique, ni un nom hors de la forme d'une classe
+    if (Object.hasOwn(bundler.classes, name.slice(0, -3))) continue // classe de ce build
+    const file = join(dir, name)
+    if (!noted.has(name) && !builtHead(file)) continue // jamais un fichier que la construction n'a pas écrit
+    DeliveredFiles.drop(file)
+    try {
+      unlinkSync(file)
+      removed.push(`node/${name}`)
+    }
+    catch {
+      failed.push(`node/${name}`)
+    }
+  }
+}
+
 // --------------------------------------------------------------------------
 // pruneBundleChunks() : la purge du mode 'bundle'. Le cœur est dans le fichier unique : `mjs_core-….js` n'existe pas, la garde
 // `no-core` de pruneOrphans() ne dit rien ici. Les seuls candidats sont les fichiers que le registre dit écrits à côté du
 // manifeste par un build (clé `chunks`) et que CE build n'a pas réécrits — un module retiré ou renommé laisse les siens d'un
 // processus à l'autre —, jamais un fichier reconnu à la forme de son nom : un fichier d'auteur nommé `chunk-deadbeef.js`, posé à
 // côté du manifeste (dans le dossier de sortie ou ailleurs), n'y figure pas. Un registre présent mais illisible bloque tout.
-// Hors ces fichiers, seules partent les feuilles des variantes retirées des sources, comme dans les autres modes (cf. pruneLayoutStyles).
+// Hors ces fichiers, seules partent les feuilles des variantes retirées des sources et les sorties pour Node des classes retirées des
+// sources, comme dans les autres modes (cf. pruneLayoutStyles, pruneNodeClasses).
 // --------------------------------------------------------------------------
 export function pruneBundleChunks(bundler: Bundler): { removed: string[], failed: string[], skipped?: 'registry-unreadable' } {
   const dir  = dirname(bundler.manifestPath)
@@ -701,6 +767,7 @@ export function pruneBundleChunks(bundler: Bundler): { removed: string[], failed
   const removed: string[] = []
   const failed: string[]  = []
   pruneLayoutStyles(bundler, removed, failed)
+  pruneNodeClasses(bundler, removed, failed)
   const manifest = basename(bundler.manifestPath)
   for (const name of bundleNeighborFiles(bundler.manifestPath)) {
     if (bundler['bundleChunkFiles'].has(name) || name.replace(/\.map$/, '') === manifest) continue // écrit ce tour-ci, ou le manifeste lui-même
@@ -735,8 +802,11 @@ export function pruneBundleChunks(bundler: Bundler): { removed: string[], failed
 // n'a pas réécrits (cf. pruneI18nFragments) : jamais un fichier de l'utilisateur, jamais d'après la forme du nom.
 // Une feuille `<module>.<nom>.css` que le registre dit écrite pour un `<style name>` et que ce build n'a pas réécrite part aussi : sa
 // variante a quitté les sources (cf. pruneLayoutStyles).
+// Dans `node/`, seule part la sortie pour Node d'une classe qui a quitté les sources (`node/<Classe>.js`), notée au registre (clé
+// `nodeClasses`) ou reconnue à sa première ligne (cf. pruneNodeClasses) : jamais un autre fichier de `node/`, ni un fichier plus profond.
 //
-// JAMAIS touché : un SOUS-DOSSIER (i18n/, mjs_pages/… — readdirSync filtré à `isFile()`) ; un
+// JAMAIS touché : un autre SOUS-DOSSIER (mjs_pages/…) ni ce qu'il contient, hors des deux cas dits ci-dessus (la boucle d'outputDir est
+// filtrée à `isFile()`) ; un
 // DOTFILE (`.mangle-cache.json`, `.mjs-theme-vars.json`) ; un nom STABLE qui ne matche pas la
 // famille hachée (le manifeste, un CSS de layout `<module>.<layout>.css` déposé à la main, `mjs-precache.json`) ;
 // tout fichier ÉTRANGER au build ; ni sur un compile qui a resservi son cache. LE MANIFESTE, PAR
@@ -745,7 +815,8 @@ export function pruneBundleChunks(bundler: Bundler): { removed: string[], failed
 // `emittedThisCompile`, un nom qui matche s'auto-détruisait sinon au build qui vient de l'écrire.
 //
 // Mode `js: 'bundle'` : le cœur est dans le fichier unique, le reste de cette méthode ne s'applique pas ; seule tourne la
-// purge des fichiers écrits à côté du manifeste que le registre consigne (cf. pruneBundleChunks).
+// purge des fichiers écrits à côté du manifeste que le registre consigne, des feuilles des variantes et des sorties pour Node des
+// classes retirées (cf. pruneBundleChunks).
 //
 // GARDES, sans exception (rendent `{ removed: [], failed: [], skipped: '…' }` sans rien lire ni
 // supprimer — `skipped` absent seulement quand la purge a tourné) :
@@ -822,7 +893,7 @@ export function pruneOrphans(bundler: Bundler): { removed: string[], failed: str
   const unusedRenderSheets = new Set(staleRenderSheets(dirname(bundler.manifestPath)))
   const shortPurges        = new Set<string>()
   for (const entry of readdirSync(bundler.outputDir, { withFileTypes: true })) {
-    if (!entry.isFile()) continue // jamais un sous-dossier (i18n/, mjs_pages/…)
+    if (!entry.isFile()) continue // jamais un sous-dossier (i18n/ et node/ ont leur purge à part, cf. pruneI18nFragments, pruneNodeClasses)
     const name = entry.name
     if (name.startsWith('.')) continue // jamais un dotfile (.mangle-cache.json…, .mjs-outputs.json compris)
     if (manifestName !== null && name.replace(/\.map$/, '') === manifestName) continue // jamais le manifeste, ni son .map
@@ -846,8 +917,10 @@ export function pruneOrphans(bundler: Bundler): { removed: string[], failed: str
       failed.push(name)
     }
   }
-  // feuilles des variantes retirées des sources : avant la réécriture du registre par pruneI18nFragments, qui ne les cite plus
+  // feuilles des variantes et sorties pour Node des classes retirées des sources : avant la réécriture du registre par
+  // pruneI18nFragments, qui ne les cite plus
   pruneLayoutStyles(bundler, removed, failed)
+  pruneNodeClasses(bundler, removed, failed)
   if (existsSync(registryPath)) {
     const fragments = bundler['pruneI18nFragments'](knownExt, shortPurges)
     removed.push(...fragments.removed)

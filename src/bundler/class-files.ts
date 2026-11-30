@@ -211,10 +211,14 @@ export function classScope(js: string, name: string, members: string[], file: st
   return output
 }
 
+/** première ligne de la sortie pour Node d'une classe (cf. nodeClassSource), la même depuis que cette sortie existe : la purge y
+ *  reconnaît la sortie qu'une version d'avant a écrite sans la noter au registre des sorties (cf. outputs.pruneNodeClasses) */
+export const NODE_CLASS_HEAD = 'const µ = globalThis.µ ??= {}'
+
 /** la sortie pour Node d'une classe : son code compilé, `µ` pris sur `globalThis` (créé au besoin, partagé par les classes
  *  chargées), l'import d'une autre classe réécrit vers sa sortie voisine (`./Nom.js`) */
 export function nodeClassSource(js: string, classes: Record<string, string>): string {
   const byPath = new Map(Object.entries(classes).map(([name, path]) => [path, name]))
   const body   = js.replace(/import\s*(["'])µasset\('([^']+)'\)\1;?/g, (whole: string, _q: string, path: string) => byPath.has(path) ? `import './${byPath.get(path)}.js'` : whole)
-  return `const µ = globalThis.µ ??= {}\n${body}`
+  return `${NODE_CLASS_HEAD}\n${body}`
 }

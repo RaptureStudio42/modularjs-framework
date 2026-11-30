@@ -822,8 +822,8 @@ async function run(argv: string[]): Promise<void> {
       // le prérendu ne les réécrive — un dossier servi qui perd puis retrouve le fichier que ses
       // pages d'entrée démarrent. Prérendu qui échoue : rien n'est purgé (ce build ne sait plus ce
       // qu'il a émis) — les fichiers du précédent restent servis. Opt-out `"prune": false` dans
-      // mjs.config.json. Jamais un sous-dossier (i18n/, mjs_pages/), jamais un nom stable — cf.
-      // Bundler.pruneOrphans
+      // mjs.config.json. Dans un sous-dossier, seuls partent les fragments de `i18n/` et la sortie `node/` d'une classe retirée
+      // (jamais mjs_pages/…) — cf. Bundler.pruneOrphans
       if (rest && !prerenderFatal && found?.config.prune !== false) {
         const { removed, failed, skipped } = last.pruneOrphans()
         const purgedDir = relative(process.cwd(), last.outputDir) || '.'

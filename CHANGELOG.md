@@ -2,6 +2,14 @@
 
 Toutes les évolutions notables de `modularjs-framework` sont consignées ici. Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/), versionnage [SemVer](https://semver.org/lang/fr/).
 
+## [4.1.5] — 2026-11-28
+
+Ce qui change pour une application 4.1.4 : [guide de passage, « Depuis la 4.1.5 »](UPGRADE-V4.0-TO-V4.1.md#depuis-la-415).
+
+### Construction
+
+- **Corrigé — `mjs build` retire la sortie `node/` d'une classe retirée du projet** : une classe globale supprimée ou renommée perdait sa sortie du navigateur à la purge mais gardait `node/<Classe>.js`, sans un mot, et un test Node chargeait encore une classe qui n'existait plus. La purge la retire maintenant et la nomme (`– node/<Classe>.js`), avec ou sans `--cache`, en développement comme en production, en `"js": "bundle"` aussi. La construction note ces fichiers au registre `.mjs-outputs.json` (clé `nodeClasses`). La copie laissée par une version d'avant la 4.1.5 se reconnaît à sa première ligne (`const µ = globalThis.µ ??= {}`) : un fichier à vous posé dans `node/` qui commence ainsi, sous le nom d'une classe absente du projet, part aussi ; tout autre fichier de `node/` reste, et un dossier `node/` qui est un lien symbolique n'est jamais purgé. `"prune": false` ne retire toujours rien.
+
 ## [4.1.4] — 2026-11-25
 
 Ce qui change pour une application 4.1.3 : [guide de passage, « Depuis la 4.1.4 »](UPGRADE-V4.0-TO-V4.1.md#depuis-la-414).

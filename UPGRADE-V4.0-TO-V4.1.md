@@ -160,6 +160,10 @@ Les processus d'un même bus MJS WS (adaptateur Redis ou mémoire) passent ensem
 
 - Dans une liste à clé (`{for … by …}`), une ligne qui reçoit un autre objet à la même clé (liste rechargée, ou écrite dans le gabarit et refaite à chaque rendu) ne redonne plus à ses composants que les props qui lisent cette ligne : son élément, ou un `{const}` qui le lit. Une prop qui ne la lit pas (`ouvert={$o}`, l'index seul) garde ce que l'enfant a écrit tant que le parent ne change pas sa valeur. Pour qu'un enfant reparte de la valeur du parent à chaque recharge, recréez-le par un bloc `{key}` ou liez la prop dans les deux sens (`!{…}`).
 
+## Depuis la 4.1.5
+
+- `mjs build` retire maintenant `node/<Classe>.js` quand la classe quitte le projet (supprimée ou renommée), y compris la copie laissée par une version d'avant. Un test Node qui chargeait encore la sortie d'une classe retirée échoue désormais à l'import. Un fichier à vous rangé dans `node/` sous le nom d'une classe absente et qui commence par `const µ = globalThis.µ ??= {}` part aussi : renommez-le, changez sa première ligne ou rangez-le ailleurs. Un dossier `node/` qui est un lien symbolique n'est pas purgé. Dès que le projet a une classe, le registre `.mjs-outputs.json` porte une clé de plus, `nodeClasses`.
+
 ## Noms internes renommés, pour vos tests et vos sondes
 
 Aucune appli ne doit lire un nom qui commence par `_mjs_` : il peut changer sans préavis. Si vos tests ou vos sondes en lisent quand même un (`µ._mjs_…`, `el._mjs_…`), voici ceux qui changent dans la 4.1. Les autres gardent leur nom (`_shadow`, `µ._mjs_store`, `µ._mjs_txt`, `µ._mjs_ws`, `µ._mjs_dispatch`, `µ._mjs_setComputed`…).
