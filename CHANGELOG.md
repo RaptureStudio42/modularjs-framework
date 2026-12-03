@@ -2,6 +2,20 @@
 
 Toutes les évolutions notables de `modularjs-framework` sont consignées ici. Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/), versionnage [SemVer](https://semver.org/lang/fr/).
 
+## [4.1.6] — 2026-12-03
+
+Ce qui change pour une application 4.1.5 : [guide de passage, « Depuis la 4.1.6 »](UPGRADE-V4.0-TO-V4.1.md#depuis-la-416).
+
+### Composants
+
+- **Corrigé — une ligne de liste à clé qui porte un `{if}` ou un `{key}` à sa racine ne reste plus à l'écran quand ce bloc change** : dans un composant qui a une transition, un effet, un `:attach`, un `:this`, un `:flip` ou un champ lié à une variable typée du `<vars>`, une ligne de `{for … by …}` qui passe à un composant enfant une prop qui lit la ligne (`<@jour src={r.id}>`, dans le bloc ou à côté) laissait l'ancienne ligne à l'écran, ses composants enfants compris : 3 lignes, puis 6, puis 9 au fil des bascules. Chaque clé garde maintenant une seule ligne, sur la bonne branche, en développement comme en production. Une clé qui contient la condition (`key: "#{id}:#{ouvert}"`), qui contournait le défaut, n'est plus nécessaire.
+
+### Gestionnaires d'événements
+
+- **Corrigé — dans Chromium (Chrome, Edge, Android), un `@touchstart`, `@touchmove` ou `@wheel` qui annule retient le défilement** : l'annulation (`.prevent`, ou `e.preventDefault()` dans le gestionnaire) restait sans effet : l'événement arrivait non annulable, la zone défilait, et après un long glisser le toucher suivant pouvait être perdu. Chromium ne compte pas l'écouteur que MJS pose sur l'ombre du composant quand il décide si un appui ou la molette attend la page : chaque balise qui porte un gestionnaire d'un type non passif reçoit maintenant en plus un écouteur vide, posé sur elle (à la racine, dans un `{if}`, une ligne de `{for}` même ajoutée après coup ou reprise du rendu serveur, un contenu glissé dans un `<@slot>`, une copie de `*marquee`, une `<@element>` qui change de nom, après un rechargement à chaud). Dans un composant, toutes les balises de ce type le reçoivent et font attendre la page avant de défiler, même celle dont le gestionnaire n'annule pas ; un `µon` qui annule sur une telle balise agit aussi. Firefox n'avait pas le défaut ; `@touchend` n'était pas concerné. En production, une appli sans un tel gestionnaire garde le même cœur, à l'octet ; avec, il grossit d'environ 500 octets (230 compressés). Le cœur de développement grossit d'environ 3,5 ko pour toute appli : un rechargement à chaud peut ajouter un tel gestionnaire.
+- **Corrigé — une fonction nommée qui annule un toucher ou la molette est prise en compte** : quand l'attribut nomme une fonction ou une méthode du fichier (`@touchmove=glisse`, `={glisse(e)}`, `=@glisse`, la forme nue `@touchmove`) qui appelle `e.preventDefault()`, directement ou par une autre fonction du fichier qu'elle appelle, le routeur de ce type restait passif dans tous les navigateurs : l'annulation ne faisait rien (le navigateur l'ignorait et le disait dans la console). Il ne l'est plus, comme avec `.prevent`. Une fonction venue d'un autre fichier, rangée dans une variable ou reçue en prop n'est pas lue : gardez alors l'annulation dans l'attribut. Une fonction qui en cite une autre sans l'appeler, ou un `preventDefault` écrit dans un texte, ne compte pas. Un composant sans un tel gestionnaire garde une sortie identique à l'octet.
+- **Corrigé — `<@window>`, `<@document>`, `<@html>` et `<@body>` : une molette ou un toucher qui annule retient la page** : le navigateur rend passifs d'office les écouteurs `touchstart`, `touchmove` et `wheel` posés sur la fenêtre, le document et le corps de la page, et `<@window @wheel={e.preventDefault()}>` laissait défiler la page, dans Chromium comme dans Firefox. Un gestionnaire qui annule dans son attribut est maintenant posé non passif. Une fonction qu'il nomme n'est pas lue : écrivez l'annulation dans l'attribut.
+
 ## [4.1.5] — 2026-11-28
 
 Ce qui change pour une application 4.1.4 : [guide de passage, « Depuis la 4.1.5 »](UPGRADE-V4.0-TO-V4.1.md#depuis-la-415).

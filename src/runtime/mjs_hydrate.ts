@@ -247,6 +247,10 @@ if (µ.Element) {
             var built = tplFn(it, ix, refs);
             // éléments enregistrés pour le routage des événements, sauf si le tplFn l'a fait (`_mjs_reg`)
             if (!refs._mjs_reg) this._mjs_registerRefs(refs);
+            // <cancelable-zones>
+            // ligne reprise du serveur que son gabarit a enregistrée lui-même : comme l'entrée d'une ligne (mjs_for.ts)
+            else if (this._mjs_blk && refs._mjs_reg.ids) µ._mjs_blkMark(refs);
+            // </cancelable-zones>
             ent = {nodes: nodes, __nodes: refs, _mjs_updFn: built.updateFn || null, _mjs_init: built._mjs_init || 0, _mjs_p: built._mjs_p, _mjs_it: it, _mjs_ix: ix, _mjs_br: void 0};
             refs._mjs_ent = ent;
           }

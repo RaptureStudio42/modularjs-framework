@@ -1976,6 +1976,8 @@ export interface CompileOpts {
   handlerScope?: Set<string> | null
   // les constantes du <script> et du <script module> (cf. ResetOpts)
   handlerConsts?: string[]
+  // les fonctions et les méthodes du fichier qui peuvent annuler l'événement (cf. ResetOpts)
+  preventingNames?: ReadonlySet<string>
   // la langue du <script> du composant (cf. ResetOpts)
   scriptLang?: string
   analyzer?: any
@@ -2257,6 +2259,7 @@ export function compile(htmlRaw: string, opts: CompileOpts = {}): CompileResult 
     externalVars: opts.externalVars ?? [],
     handlerScope: opts.handlerScope,
     handlerConsts: opts.handlerConsts,
+    preventingNames: opts.preventingNames,
     scriptLang: opts.scriptLang,
     moduleName: opts.moduleName,
     lint: opts.lint,

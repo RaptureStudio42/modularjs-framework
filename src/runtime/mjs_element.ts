@@ -2074,8 +2074,27 @@ MJS_BOOLEAN_PROPS = new Set(['value', 'checked', 'disabled', 'open', 'readonly',
   tab = { _mjs_reg: d, _mjs_ent: r._mjs_ent };
   for (i = 0; i < d.ids.length; i++) if (r[d.ids[i]] === from) tab[d.ids[i]] = to;
   to._mjs_ev = tab;
+  // <cancelable-zones>
+  if (d.o._mjs_blk) µ._mjs_blkMark(tab);
+  // </cancelable-zones>
 };
 // </copy-listeners>
+// <cancelable-zones>
+// l'écouteur vide, non passif, posé sur chaque balise d'une table (cf. `_mjs_registerRefs`) dont le composant garde ce type non passif
+// (`_mjs_blk` : identifiant → types, cf. `_mjs_bindEvents`) : Chromium compte alors la balise comme une zone où l'appui et la molette
+// attendent la page, l'événement arrive annulable et l'annulation du gestionnaire, routé depuis l'ombre, prend effet. Une seule fonction
+// pour toutes : posée de nouveau sur la même balise pour le même type, elle n'y est toujours qu'une fois
+µ._mjs_blkNoop = function() {};
+µ._mjs_blkMark = function(tab) {
+  var d = tab._mjs_reg, b = d.o._mjs_blk, i, k, n, t;
+  if (!b) return;
+  for (i = 0; i < d.ids.length; i++) {
+    n = tab[d.ids[i]];
+    t = b[d.ids[i]];
+    if (n && t) for (k = 0; k < t.length; k++) n.addEventListener(t[k], µ._mjs_blkNoop, { passive: false });
+  }
+};
+// </cancelable-zones>
 // <free-handler-no-signals>
 // gestionnaire de `<@window>`, `<@document>`… (transpiler/macros.ts) dans un cœur sans graphe des signaux : aucun calcul en cours à
 // quitter, il reste tel quel ; avec le graphe, mjs_signals.ts pose celui qui le tient hors du calcul en cours (bloc retiré, bundler/index.ts)
@@ -4277,6 +4296,28 @@ var _mjs_agK = new WeakMap(), _mjs_agW = new WeakSet();
     // Auto-passive : les types listés (touch/wheel sans preventDefault) sont
     // enregistrés `passive` → le navigateur scrolle sans attendre le handler.
     const passiveSet = passive ? new Set(passive) : null;
+    // <cancelable-zones>
+    // Chromium ne compte pas un écouteur posé sur une ombre quand il décide si un appui ou la molette doit attendre la page : sans écouteur
+    // non passif sur la balise touchée, touchstart, touchmove et wheel arrivent non annulables et la zone défile, même quand le gestionnaire
+    // annule. Chaque balise d'un de ces types que le compilateur laisse non passif (gestionnaire qui peut annuler, absent de `passive`)
+    // reçoit donc en plus un écouteur vide non passif, posé sur elle (µ._mjs_blkMark) : celles de la racine ici, déjà enregistrées par
+    // `_mjs_mount` (encore hors de l'ombre pour un composant léger ou qui attend ses props), les suivantes par `_mjs_registerRefs`,
+    // `µ._mjs_evCopy` et l'entrée d'une ligne. Toutes les balises du type, même celle dont le gestionnaire n'annule pas : le compilateur
+    // décide par composant et par type
+    let __blk;
+    for (const t of ['touchstart', 'touchmove', 'wheel']) {
+      if (!routes[t] || passiveSet && passiveSet.has(t)) continue;
+      for (const id of Object.keys(routes[t])) ((__blk ||= {})[id] ||= []).push(t);
+    }
+    this._mjs_blk = __blk;
+    if (__blk && this._mjs_nodes) {
+      let __last;
+      for (const id in __blk) {
+        const r = this._mjs_nodes[id] && this._mjs_nodes[id]._mjs_ev;
+        if (r && r !== __last && r._mjs_reg.o === this) µ._mjs_blkMark(__last = r);
+      }
+    }
+    // </cancelable-zones>
     // la phase où l'événement se route : un événement qui remonte l'est à la remontée, comme un écouteur posé sur
     // la balise (un `stopPropagation()` natif d'un descendant arrête nos gestionnaires, `.stop` ne prive jamais la
     // cible des siens, l'enfant joue avant la balise que son parent a posée) ; à la capture (1), celui qui ne
@@ -4779,6 +4820,10 @@ var _mjs_agK = new WeakMap(), _mjs_agW = new WeakSet();
       tab[id]  = n;
       n._mjs_ev = tab;
     }
+    // <cancelable-zones>
+    // balises posées après `_mjs_bindEvents` (blocs, lignes) : l'écouteur vide des types qui peuvent annuler (cf. `_mjs_bindEvents`)
+    if (tab !== void 0 && this._mjs_blk) µ._mjs_blkMark(tab);
+    // </cancelable-zones>
   }
 
   // `_mjs_injectSlots` (slots indexés `<@slot {i}/>`) : mjs_slots.ts, joint seulement si le code

@@ -75,7 +75,7 @@ import { t, type MsgKey } from '../messages/index.js'
 import { maskHtmlComments as maskCommentsInHtml, readHtmlComment, createMaskTable, replaceBlocks } from '../mask.js'
 import { decode, encode } from '@jridgewell/sourcemap-codec'
 import { chainSourceMaps, shiftGeneratedPosition, finalizeSourceMap, chainOverMap } from './source-map-chain.js'
-import { MASK_STRINGS_AND_COMMENTS_RE, lintSingletonConsume, lintImportDollarName, lintEffectTopLevel, lintEffectHandler, lintEffectOldName, lintEmitInModule, lintOnUrlChangeLegacy, parseModuleAst, lintUndeclaredTopLevelAssignment, collectInstanceProps, collectHandlerInstanceProps, lintElementPropertyAtConstruction, sourceLineOf, lintNoRawImport, INLINE_ARROW_CIVET_RE, checkInlineHandlers, lintHandlerSelfRefDeclaration, lintHandlerBareMethod, checkHandlerReferences, maskDocBlocks, maskStringsAndComments } from './lint.js'
+import { MASK_STRINGS_AND_COMMENTS_RE, lintSingletonConsume, lintImportDollarName, lintEffectTopLevel, lintEffectHandler, lintEffectOldName, lintEmitInModule, lintOnUrlChangeLegacy, parseModuleAst, lintUndeclaredTopLevelAssignment, collectInstanceProps, collectPreventingNames, collectHandlerInstanceProps, lintElementPropertyAtConstruction, sourceLineOf, lintNoRawImport, INLINE_ARROW_CIVET_RE, checkInlineHandlers, lintHandlerSelfRefDeclaration, lintHandlerBareMethod, checkHandlerReferences, maskDocBlocks, maskStringsAndComments } from './lint.js'
 import { browserGlobals, warnAboutLocals } from './handler-globals.js'
 import { applyCivetDialectSugar, singletonsDeclares, applyMjsSugarToScript, writesInFunctions } from './sugar.js'
 import { collectBuildChecks, scriptRoutes, scriptRouteTargets, templateViews, type BuildChecks, type I18nKeySeen } from './build-checks.js'
@@ -3477,6 +3477,9 @@ async function transpileImpl(
   // les noms que le <script>, le <script module> et les imports fournissent aux gestionnaires (cf. checkHandlerReferences)
   const importedNames = new Set([...collectImportNames(scriptAst), ...collectImportNames(moduleAst)])
   const handlerNames  = new Set([...moduleTopVars, ...scriptVars, ...scriptConsts, ...moduleVars, ...externalVars, ...importedNames])
+  // les fonctions et les méthodes du <script> et du <script module> qui peuvent annuler l'événement : un gestionnaire touchstart,
+  // touchmove ou wheel qui en nomme une garde son type non passif (cf. collectPreventingNames)
+  const preventingNames = collectPreventingNames([{ ast: moduleAst, js: moduleCompiled.code }, { ast: scriptAst, js: scriptJs }])
   // 10. Generator HTML — V2 retourne aussi `effectsByVar` (Map varName → codes).
   // les balises des composants du projet, relevées par le parseur pour le contrôle propUnknown (cf. transpiler/build-checks.ts)
   const projectTags: ProjectTagSeen[] = []
@@ -3489,6 +3492,7 @@ async function transpileImpl(
     externalVars,
     handlerScope: handlerNames,
     handlerConsts: [...scriptConsts, ...moduleConsts],
+    preventingNames,
     scriptLang: script.lang,
     startScript: script.raw,
     moduleName,

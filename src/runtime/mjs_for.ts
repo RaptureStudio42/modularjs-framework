@@ -335,6 +335,10 @@ if (µ.Element) {
     const refs  = built.refs || {};
     // éléments enregistrés pour le routage des événements, sauf si le tplFn l'a fait (`_mjs_reg`)
     if (!refs._mjs_reg) el._mjs_registerRefs(refs);
+    // <cancelable-zones>
+    // ligne que son gabarit a enregistrée lui-même (`_mjs_reg`, sa table) : l'écouteur vide des types qui peuvent annuler (cf. µ._mjs_blkMark)
+    else if (el._mjs_blk && refs._mjs_reg.ids) µ._mjs_blkMark(refs);
+    // </cancelable-zones>
     // nœuds de tête relevés AVANT insertion (une fois inséré, le fragment est vide) ; une seule racine le plus souvent, et alors,
     // pour un gabarit à racine unique, l'élément cloné seul, sans fragment (cf. `µ._mjs_cloneEl`)
     const frag = built.fragment;

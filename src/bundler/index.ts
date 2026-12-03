@@ -68,7 +68,7 @@ import { loadSites } from '../transpiler/load-sites.js'
 import { unescapeMu } from '../transpiler/mu-escapes.js'
 import { sectionBounds, extractSections } from '../transpiler/sections.js'
 import { scanCompiledFeatures, FIELD_BIND, scanJsTimers, scanJsReffets, scanCollections, COLLECTIONS, WEAK_COLLECTIONS, optionalSignal, fxAliasSignal, FX_KEYS, FX_CHUNK_KEYS, FX_NAMED, FX_NAMEABLE_KEYS, AUTOLOADER_MENTION, PRELOAD_MENTION, I18N_PACKS, I18N_LOADER, I18N_USED, LOOPS, FINE, VIEW_PART, STORE_HELD, RES_READ, RETAINED_WAKES, ATTACH_KEEP, ROUTES_IDLE, CHILD_PROPS, PRELOAD_LINK, WAKE_INTERACTION, FILTERED_BINDINGS, VIEW_TAG, NATIVE_HELPERS, SPREAD_CLASS, SPREAD_TAG_CLASS, SPREAD_COMPONENT, GLOBAL_ATTR_COMPONENT, ATTR_UPDATE, ATTR_SELECT, PROPS_PENDING, ATTR_FILTER, ROOT_TEXT, DYNAMIC_ELEMENT, DYNAMIC_MODULE, DERIVED_VALUES, SIG_READS, DERIVED_CHOICE, REFRESH_RUNE, STATE_ALIAS, EVERY_ID, EVERY_PAGE, EFFECT_BEFORE, EFFECT_STORE, EFFECT_ROOT, STORE_DESTROY, SIG_FREE, SIG_QUEUE, AWAIT_KEEP, AWAIT_PENDING, AWAIT_SIGNAL, LOAD_REVIEW, LOAD_FORGOTTEN, OPAQUE_MU, OPAQUE_MU_AT, opaqueMuSignal, opaqueMuOffset, opaqueMuSourceLine, OPAQUE_AJAX, OPAQUE_AJAX_AT, NAV_SERVER, VT_USED, opaqueAjaxSignal, opaqueAjaxOffset, opaqueAjaxSourceLine, TYPES_DEFAULTS, TYPES_STRICT, TYPES_HARD, AJAX_CALL, DEEP_GUARD, STORE_GUARD, STORE_KEY, TRANSITION_DIRECTIVES } from './features.js'
-import { ROW_CLONE, RAW_ROWS, LAYOUT_VAR, ATTACHMENTS, LONE_HELPERS, loneHelperSignal, scanRawRows } from './features.js'
+import { ROW_CLONE, RAW_ROWS, LAYOUT_VAR, ATTACHMENTS, LONE_HELPERS, loneHelperSignal, scanRawRows, CANCELABLE_ZONES } from './features.js'
 import { parsePlaceholder, PLACEHOLDER_CONFIG, type Placeholder } from '../effects/placeholder.js'
 import { selectFxSections, type FxClient } from './fx-sections.js'
 import { selectCoreSections, TRANSITION_LABEL, RESUME_LABEL, TOOL_PREFIX, TOOL_GROUPS, STRICT_ATTRS } from './core-sections.js'
@@ -7373,6 +7373,10 @@ export class Bundler {
     // mjs_element.ts, mjs_if.ts, mjs_key.ts, et la recherche des liens à précharger qui attend l'entrée du contenu retenu, mjs_ujs.ts) quand
     // une unité en livre
     if (!used.has(CHILD_PROPS) && !full) slim = withoutBlock(slim, 'child-props')
+    // l'écouteur vide posé sur les balises d'un type qui peut retenir le défilement (`<cancelable-zones>`, mjs_element.ts, mjs_for.ts, mjs_hydrate.ts et
+    // mjs_hotswap.ts) quand un composant de ce build garde touchstart, touchmove ou wheel non passif (cf. CANCELABLE_ZONES) ; un build de développement
+    // complet le garde : un gestionnaire qui annule peut arriver par le rechargement à chaud, sans reconstruction du cœur
+    if (!used.has(CANCELABLE_ZONES) && !full) slim = withoutBlock(slim, 'cancelable-zones')
     if (!used.has(FILTERED_BINDINGS) && !full) slim = withoutBlock(slim, 'filtered-bindings')
     if (!used.has(VIEW_TAG) && !selectedFiles.includes('mjs_router.ts') && !selectedFiles.includes('mjs_ujs.ts') && !full) slim = withoutBlock(slim, 'view-tag')
     // le suivi des vues par le routeur (bloc `<router-view>` de mjs_init.ts : une `<@view>` qui paraît ou sort de la page) : avec le routeur seulement

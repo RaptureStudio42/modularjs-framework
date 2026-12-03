@@ -230,6 +230,10 @@ Object.assign(_mjsHotInternal, { _mjs_lqb: 1, _mjs_lqk: 1 });
 // elle quand aucune unité n'a de table
 Object.assign(_mjsHotInternal, { _mjs_fine: 1, _mjs_fineIds: 1, _mjs_fq: 1, _mjs_lqf: 1, _mjs_selfW: 1 });
 // </fine-grained>
+// <cancelable-zones>
+// les types des balises qui reçoivent l'écouteur vide non passif (mjs_element.ts, _mjs_bindEvents) : retirés du cœur avec lui
+Object.assign(_mjsHotInternal, { _mjs_blk: 1 });
+// </cancelable-zones>
 function _mjsHotIsInternal(k) {
   return hasProp.call(_mjsHotInternal, k);
 }
@@ -338,6 +342,11 @@ var _mjsHotReset = { _mjs_old: 1, _mjs_list_anchor: 1, _mjs_list_cache: 1, _mjs_
 // table, sale (ses listes sont relues entières à leur première passe)
 Object.assign(_mjsHotReset, { _mjs_fine: 1, _mjs_fineIds: 1, _mjs_fq: 1, _mjs_lqf: 1 });
 // </fine-grained>
+// <cancelable-zones>
+// les types de l'écouteur vide : `_mjs_bindEvents` du nouveau code les pose à neuf, mais un composant sans gestionnaire ne l'appelle
+// pas — gardés, ceux d'avant poseraient l'écouteur sur les balises du nouveau gabarit qui en reprennent les identifiants
+Object.assign(_mjsHotReset, { _mjs_blk: 1 });
+// </cancelable-zones>
 
 // enregistrement d'une balise : sous une coquille la première fois ; pendant un rechargement, la nouvelle classe est seulement notée
 var _mjsHotDef = µ._def;

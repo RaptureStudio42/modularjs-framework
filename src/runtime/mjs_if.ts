@@ -270,6 +270,12 @@ if (µ.Element) {
         if (__d !== MJS_RESOLVED_DESTROY) __d.catch(_mjsIfNestedDestroyErr);
       }
     }
+    // une branche retirée quitte aussi le relevé de sa ligne, sinon la passe suivante la lit morte et refait la ligne
+    const __ent = __nodes && __nodes._mjs_ent;
+    if (__ent && range.length && __ent.nodes.length > 1) {
+      const __kept = __ent.nodes.filter(nd => range.indexOf(nd) < 0);
+      if (__kept.length !== __ent.nodes.length) __ent.nodes = __kept;
+    }
     if (!createFn) {
       return;
     }

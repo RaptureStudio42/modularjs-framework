@@ -1069,6 +1069,56 @@ export function collectInstanceProps(ast: acorn.Node | null): string[] {
   return [...names]
 }
 
+// les fonctions et les méthodes du <script> et du <script module> qui peuvent annuler l'événement : définies au premier niveau
+// (`function nom`, `nom = …`, `let` / `const` / `var nom = …`, `@nom = …`, `export function nom`) par une fonction ou une flèche
+// dont le corps appelle `preventDefault`, ou appelle (`nom(…)`, `@nom(…)`, `nom.call(…)`) une fonction déjà retenue, jusqu'à ce que
+// plus rien n'entre. Appels lus sur l'arbre du JavaScript compilé de chaque bloc : un nom seulement cité (rappel rangé,
+// `removeEventListener`), un paramètre du même nom ou une chaîne ne comptent pas ; une fonction importée, rangée dans une variable de
+// l'état ou reçue en valeur n'est pas lue. Un gestionnaire `touchstart` / `touchmove` / `wheel` qui en nomme une garde son type non
+// passif (cf. generator/attributes)
+export function collectPreventingNames(blocks: Array<{ ast: acorn.Node | null, js: string }>): Set<string> {
+  const names = new Set<string>()
+  // aucun bloc n'appelle preventDefault : rien à lire
+  if (!blocks.some((b) => b.ast && b.js.includes('preventDefault'))) return names
+  const definitions: Array<{ name: string, prevents: boolean, calls: Set<string> }> = []
+  const define = (name: string | undefined, fn: any): void => {
+    if (!name || !/^(?:FunctionDeclaration|FunctionExpression|ArrowFunctionExpression)$/.test(fn?.type ?? '')) return
+    const definition = { name, prevents: false, calls: new Set<string>() }
+    walk.full(fn, (node: any) => {
+      if (node.type !== 'CallExpression') return
+      const callee = node.callee
+      const member = callee.type === 'MemberExpression' && !callee.computed ? callee.property.name as string : null
+      if (member === 'preventDefault') definition.prevents = true
+      else if (callee.type === 'Identifier') definition.calls.add(callee.name)
+      else if (member && callee.object.type === 'ThisExpression') definition.calls.add(member)
+      else if ((member === 'call' || member === 'apply') && callee.object.type === 'Identifier') definition.calls.add(callee.object.name)
+    })
+    definitions.push(definition)
+  }
+  for (const { ast } of blocks) {
+    for (const stmt of ((ast as any)?.body ?? []) as any[]) {
+      const node   = stmt.type === 'ExportNamedDeclaration' && stmt.declaration ? stmt.declaration : stmt
+      const assign = node.type === 'ExpressionStatement' && node.expression.type === 'AssignmentExpression' && node.expression.operator === '=' ? node.expression : null
+      if (node.type === 'FunctionDeclaration') define(node.id?.name, node)
+      else if (node.type === 'VariableDeclaration') for (const d of node.declarations) define(d.id?.type === 'Identifier' ? d.id.name : undefined, d.init)
+      else if (assign?.left.type === 'Identifier') define(assign.left.name, assign.right)
+      else if (assign?.left.type === 'MemberExpression' && assign.left.object.type === 'ThisExpression' && !assign.left.computed) define(assign.left.property?.name, assign.right)
+    }
+  }
+  for (const d of definitions) if (d.prevents) names.add(d.name)
+  // une fonction qui en appelle une qui annule annule aussi
+  let grew = names.size > 0
+  while (grew) {
+    grew = false
+    for (const d of definitions) {
+      if (names.has(d.name) || ![...d.calls].some((c) => names.has(c))) continue
+      names.add(d.name)
+      grew = true
+    }
+  }
+  return names
+}
+
 // les noms que le code d'un gestionnaire du HTML pose sur le composant (`@sock = …`, `[@sock] = …`,
 // `{ k: @sock } = …`), lus sur le texte : ce code n'est compilé qu'après le HTML, qui a besoin de ces noms
 export function collectHandlerInstanceProps(code: string, lang: string): string[] {

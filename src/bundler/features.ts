@@ -298,6 +298,11 @@ export const LOAD_REVIEW = 'load_review'
 // n'entre au cœur d'une appli qui appelle µload que si une unité de ce build l'écrit ; un nom fabriqué à l'exécution n'y mène pas. Signal à part,
 // comme BOUCLES
 export const LOAD_FORGOTTEN = 'load_forgotten'
+// un composant qui garde non passif un type touchstart, touchmove ou wheel (son gestionnaire peut annuler : le type manque au second argument de
+// `_mjs_bindEvents`, transpiler/index.ts) : l'écouteur vide posé sur ses balises, que Chromium compte pour laisser l'annulation prendre effet (blocs
+// balisés `<cancelable-zones>` de mjs_element.ts, mjs_for.ts, mjs_hydrate.ts et mjs_hotswap.ts), n'entre au cœur de production qu'avec lui. Signal à
+// part, comme BOUCLES : une appli sans ce cas reçoit un cœur de production identique à l'octet
+export const CANCELABLE_ZONES = 'cancelable_zones'
 
 // ---- morceaux du cœur retirés à la construction quand l'appli ne s'en sert pas ----
 // une ligne de `{for}` à racine unique : son gabarit se copie par `µ._mjs_cloneEl` (generateCloneFnBody, generator/paths.ts). L'élément du dernier
@@ -833,6 +838,27 @@ const REGEX_RES = /(?<![\w$\u00b5\\.])µ\s*\??\.\s*res(?![\w$\u00b5])/
 const REGEX_FORM = /(?<![\w$\u00b5\\])(?<!(?<!\.\.)\.\s*)(?:µ|mjs)\s*\??\.\s*form(?![\w$\u00b5])/
 // l'ouverture de l'enveloppe d'une boucle qui écrit l'état, cherchée sans son objet (`µ`/`mjs` selon la config du projet)
 const REGEX_LOOPS = /\._mjs_lq\+\+;\s*try\s*\{/
+// l'appel que le compilateur écrit sur une ligne (`this._mjs_bindEvents({…}, […]);`, JSON) : ses routes, puis ses types passifs. Un appel qui nomme
+// un des trois types sans se lire ainsi compte (jamais de faux « non » : au pire, le bloc gardé pour rien)
+const REGEX_BIND_EVENTS_CALL = /_mjs_bindEvents\([^\n]*/g
+const REGEX_BIND_EVENTS_ARGS = /^_mjs_bindEvents\((\{.*?\})(?:, (\[[^\]]*\]))?\);/
+const REGEX_CANCELABLE_TYPE  = /"(?:touchstart|touchmove|wheel)"/
+function keepsCancelableZones(js: string): boolean {
+  for (const [call] of js.matchAll(REGEX_BIND_EVENTS_CALL)) {
+    if (!REGEX_CANCELABLE_TYPE.test(call)) continue
+    const m = REGEX_BIND_EVENTS_ARGS.exec(call)
+    if (m === null) return true
+    try {
+      const routes  = JSON.parse(m[1])
+      const passive = m[2] === undefined ? [] : JSON.parse(m[2])
+      if (['touchstart', 'touchmove', 'wheel'].some((t) => Object.prototype.hasOwnProperty.call(routes, t) && !passive.includes(t))) return true
+    }
+    catch {
+      return true
+    }
+  }
+  return false
+}
 // la table de la mise à jour fine posée dans `init`, cherchée sans son receveur
 const REGEX_FINE = /\._mjs_fine = \{/
 // un objet du magasin ou d'un état de module qui peut finir dans une variable `$` (cf. STORE_HELD), cherché sans son objet (`µ`/`mjs`
@@ -1546,6 +1572,7 @@ export function scanCompiledFeatures(compile: string, data?: FeatureScanData, al
   if (REGEX_I18N_USED.test(js)) used.add(I18N_USED)
   if (REGEX_I18N_PACKS.test(js)) used.add(I18N_PACKS)
   if (REGEX_LOOPS.test(js)) used.add(LOOPS)
+  if (keepsCancelableZones(js)) used.add(CANCELABLE_ZONES)
   if (REGEX_FINE.test(js)) used.add(FINE)
   if (REGEX_STORE_HELD.test(masked) || (REGEX_STORE_ROWS.test(masked) && (REGEX_COMPONENT_PROP.test(masked) || holdsRow(masked)))) used.add(STORE_HELD)
   if (REGEX_RETAINED_WAKES.test(js)) used.add(RETAINED_WAKES)

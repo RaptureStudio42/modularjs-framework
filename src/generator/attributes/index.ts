@@ -33,7 +33,7 @@ import type { EntryScope, LoopInfo } from '../compile.js'
 import { t } from '../../messages/index.js'
 import { suggestKey } from '../../bundler/config.js'
 import { maskNonCode } from '../../mask.js'
-import { BROWSER_FUNCTIONS, BROWSER_FUNCTIONS_REFUSING_EVENT, HANDLER_REFERENCE_RE } from '../../handler-reference.js'
+import { BROWSER_FUNCTIONS, BROWSER_FUNCTIONS_REFUSING_EVENT, HANDLER_REFERENCE_RE, PASSIVE_EVENTS, citesName } from '../../handler-reference.js'
 import { adjustAttr, SVG_NS, MATH_NS } from '../paths.js'
 
 export interface AttrCtx {
@@ -1262,10 +1262,12 @@ function eventListener(env: AttrCtx): AttrResult {
 
   // Auto-passive : pour touchstart/touchmove/wheel, le listener délégué est
   // enregistré `passive` par défaut (scroll fluide). On note ici si un handler
-  // de ce type appelle preventDefault (modifier `.prevent` OU appel direct
-  // dans le corps) — auquel cas le runtime bascule ce type en non-passif.
+  // de ce type peut appeler preventDefault (modifier `.prevent`, appel direct
+  // dans le corps, ou fonction ou méthode du fichier qu'il nomme et qui annule,
+  // cf. state.preventingNames, chaînes et commentaires du corps masqués) — auquel
+  // cas le runtime bascule ce type en non-passif.
   if (PASSIVE_EVENTS.has(evt) &&
-      (parts.includes('prevent') || /\bpreventDefault\b/.test(rawContent))) {
+      (parts.includes('prevent') || /\bpreventDefault\b/.test(rawContent) || citesName(maskNonCode(rawContent, state.scriptLang), state.preventingNames))) {
     state.eventsWithPrevent.add(evt)
   }
 
@@ -1285,10 +1287,6 @@ function eventListener(env: AttrCtx): AttrResult {
 
   return { id }
 }
-
-/** Événements pour lesquels le listener délégué peut être `passive` (scroll
- * fluide). Voir `eventsWithPrevent` dans CompilerState. */
-const PASSIVE_EVENTS = new Set(['touchstart', 'touchmove', 'wheel'])
 
 // ============================================================================
 // BindingStandard — port de attributes/binding_standard.rb

@@ -43,6 +43,8 @@ export interface ResetOpts {
   handlerScope?: Set<string> | null
   // les constantes du <script> et du <script module> (cf. CompilerState.handlerConsts)
   handlerConsts?: string[]
+  // les fonctions et les méthodes du fichier qui peuvent annuler l'événement (cf. CompilerState.preventingNames)
+  preventingNames?: ReadonlySet<string>
   // la langue du <script> du composant (cf. CompilerState.scriptLang)
   scriptLang?: string
   /** Nom du module compilé — best-effort, utilisé UNIQUEMENT pour enrichir les
@@ -109,6 +111,10 @@ export class CompilerState {
    * handler appelle preventDefault (modifier `.prevent` ou appel direct).
    * Sert à décider si le listener délégué de ce type peut être `passive`. */
   eventsWithPrevent: Set<string> = new Set()
+  /** Fonctions et méthodes du <script> et du <script module> qui peuvent annuler l'événement (cf. collectPreventingNames,
+   * transpiler/lint.ts) : un handler touchstart/touchmove/wheel qui en nomme une compte dans `eventsWithPrevent`. Vide hors du
+   * transpileur */
+  preventingNames: ReadonlySet<string> = new Set()
   inlines: string[] = []
   /** Locaux de gabarit EN PORTÉE de chaque gestionnaire de `inlines` (même index) :
    * variable et index des `{for}` englobants, argument de branche `{await}`/`{then}`,
@@ -289,6 +295,7 @@ export class CompilerState {
     this.events                   = {}
     this.eventBindCount           = {}
     this.eventsWithPrevent        = new Set()
+    this.preventingNames          = opts.preventingNames ?? new Set()
     this.inlines                  = []
     this.inlineLocals             = []
     this.inlineLines              = []

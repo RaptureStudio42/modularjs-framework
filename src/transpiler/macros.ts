@@ -28,7 +28,7 @@ import { parseEffect, effectSpec, removedEffectError } from '../effects/catalog.
 import { aliasExample } from '../effects/aliases-mjs.js'
 import { settingsComment } from '../effects/settings-comment.js'
 import { AT_RESERVED_NAMES, expandLayoutBlocks, extractBalanced, readBracesBackward, resolveTagName, Scanner, LINE_CARRIER_OPEN, LINE_CARRIER_RE, type TagRef, type TagRefAttrs } from '../parser/index.js'
-import { BROWSER_FUNCTIONS, DECLARABLE_KEYWORDS, HANDLER_REFERENCE_RE, LANGUAGE_KEYWORDS, type HandlerReference } from '../handler-reference.js'
+import { BROWSER_FUNCTIONS, DECLARABLE_KEYWORDS, HANDLER_REFERENCE_RE, LANGUAGE_KEYWORDS, PASSIVE_EVENTS, type HandlerReference } from '../handler-reference.js'
 import { readFile, traverse, type TagAttr, type Tag, type Span, type File } from '../reader/index.js'
 import { OUTSIDE_MARKUP, imgTagsInBlock } from './img-tag.js'
 import { tagsOf, readComponent, nameOf, valueOf } from './template-tree.js'
@@ -1866,7 +1866,11 @@ export function processGlobalMacros(html: string, opts: { firstLine?: number; si
       // le gestionnaire tourne hors du calcul en cours (runtime/mjs_signals.ts) : déclenché pendant le passage d'un reffet, de ce composant ou
       // d'un autre, ses lectures sont les siennes ; un cœur sans graphe des signaux le laisse tel quel (runtime/mjs_element.ts)
       setupLines.push(`@_${fnId} = µ._mjs_sigFree(@_${fnId})`)
-      attachLines.push(`${targetJs}.addEventListener('${ev}', @_${fnId})`)
+      // touchstart / touchmove / wheel : sur la fenêtre, le document, <html> et <body>, le navigateur rend passif d'office un écouteur
+      // posé sans réglage (son annulation ne ferait rien) ; un gestionnaire qui annule dans son attribut est posé non passif. Une
+      // fonction du fichier qu'il nomme n'est pas lue : ces balises sont lues avant que le <script> ne soit compilé
+      const passive = PASSIVE_EVENTS.has(ev) && /\bpreventDefault\b/.test(emitSource) ? ', { passive: false }' : ''
+      attachLines.push(`${targetJs}.addEventListener('${ev}', @_${fnId}${passive})`)
       teardownLines.push(`${targetJs}.removeEventListener('${ev}', @_${fnId})`)
     }
   }
