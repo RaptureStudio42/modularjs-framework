@@ -52,6 +52,8 @@ En MJS, le `$` change tout : la variable et l'affichage sont **liés**. Vous éc
 
 </details>
 
+Écrivez l'état dans le script, un gestionnaire d'événement, une méthode, ou une fonction confiée à une attache, à une prop ou à `:emit` : l'écriture y redessine. Jamais pendant le rendu : une écriture faite par une accolade de texte, une valeur d'attribut, la condition d'un `{if}` ou la liste d'un `{for}` (`{$l.map((v) -> $n = v)}`) ne prévient rien, ce qui est déjà dessiné ne la voit pas. Une fonction écrite dans la valeur d'une prop (balise à tiret : composant ou balise tierce) ou d'un `{const}` fait exception : appelée pendant le rendu (`<@graphe data={$l.map((v) -> $n += v)}>`), elle écrit comme un gestionnaire, et une variable qu'elle lit et écrit (`$n += v`, `$n++`) relance le rendu qui la rappelle, une boucle que MJS coupe après 10 000 rendus en suspendant les effets du composant (en développement, un avertissement le dit). Faites ce calcul dans le script, en valeur dérivée.
+
 ### Écrire dans une boucle — textes et attributs écrits une fois, à la sortie
 
 Une boucle du script qui écrit l'état écrit les textes et les attributs qui l'affichent **une fois, à sa sortie**, au lieu d'une fois par écriture : `for i in [1..1000] then $o.a.b.c = i` écrit l'état mille fois et le DOM une fois. Juste après la boucle, ces textes et attributs sont à jour : l'instruction qui suit lit le DOM final.

@@ -1,6 +1,6 @@
 {
   "name": "modularjs-framework",
-  "version": "4.1.6",
+  "version": "4.1.7",
   "description": "ModularJS (MJS) — framework front compile-time : réactivité résolue à la compilation (sans Proxy au runtime), Custom Elements + Shadow DOM, syntaxe .mjs (Civet par défaut). Compilateur + runtime + CLI dev/HMR.",
   "license": "MIT",
   "author": "Matrix",
@@ -82,6 +82,7 @@
     "docs",
     "!docs/img",
     "README.md",
+    "UPGRADE-*.md",
     "LICENSE"
   ],
   "dependencies": {

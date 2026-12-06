@@ -229,8 +229,10 @@ export interface MjsConfig {
    * cette règle.
    */
   reffets?: 'precise' | 'all'
-  /** Pages d'une table de routes : `"idle"` (défaut) chargées au repos après l'affichage, `"on"` toutes à l'ouverture, `"off"` chacune à sa première visite. */
-  routes?: { preload?: 'on' | 'idle' | 'off' }
+  /** Pages d'une table de routes : `"idle"` (défaut) chargées au repos après l'affichage, `"on"` toutes à l'ouverture, `"off"` chacune à sa première visite ;
+   *  `preloadExcept`, les pages qui ne partent qu'à leur visite, sous `"idle"` comme sous `"on"` : nom du composant tel que la table l'écrit (`mjs-` devant
+   *  permis, comme dans `bundles`), ou préfixe suivi de `*`. */
+  routes?: { preload?: 'on' | 'idle' | 'off', preloadExcept?: string[] }
   /** Composants écrits seulement sous une branche fermable (un `{if}` et ses `{else}` ; ni `{for}` ni `{await}`) : `"idle"` (défaut) préchargés
    *  au repos après l'affichage, `"off"` demandés à l'ouverture de leur branche, `"on"` préchargés au démarrage avec leur parent. */
   blocks?: { preload?: 'idle' | 'on' | 'off' }
@@ -2018,7 +2020,7 @@ function validateConfig(config: any, path: string): void {
   }
   if (config.routes !== undefined) {
     const r = config.routes
-    if (r === null || typeof r !== 'object' || Array.isArray(r) || Object.keys(r).some((k) => k !== 'preload') || (r.preload !== undefined && r.preload !== 'on' && r.preload !== 'idle' && r.preload !== 'off')) {
+    if (r === null || typeof r !== 'object' || Array.isArray(r) || Object.keys(r).some((k) => k !== 'preload' && k !== 'preloadExcept') || (r.preload !== undefined && r.preload !== 'on' && r.preload !== 'idle' && r.preload !== 'off') || (r.preloadExcept !== undefined && (!Array.isArray(r.preloadExcept) || r.preloadExcept.some((e: unknown) => typeof e !== 'string' || e.trim() === '')))) {
       throw new Error(t('bundler.config.routes-invalid', { value: JSON.stringify(r) }))
     }
   }
@@ -3307,6 +3309,7 @@ export function resolveBundlerOpts(config: MjsConfig, configDir: string) {
     derivedMode:      config.derived,
     reffetsMode:      config.reffets,
     routesPreload:    config.routes?.preload,
+    routesPreloadExcept: config.routes?.preloadExcept,
     blocksPreload:    config.blocks?.preload,
     proxy:            config.proxy,
     responsiveFontSize: config.responsiveFontSize,

@@ -154,8 +154,9 @@ function calledScriptNames(jsCode: string, script: ReadonlyMap<string, boolean>)
 // (generator/state.ts) : décider s'il faut RETENTER avant de conclure à
 // l'absence de dépendance, plutôt que d'avaler l'échec en silence.
 // ============================================================================
-// `script` : noms du premier niveau du `<script>` (cf. scriptFunctions), absent pour les appelants qui n'en ont pas
-export function analyzeSnippetOrNull(jsCode: string, key = false, script?: ReadonlyMap<string, boolean> | null): string[] | null {
+// `script` : noms du premier niveau du `<script>` (cf. scriptFunctions), absent pour les appelants qui n'en ont pas. `fnWrites` : la cible
+// d'un `=` simple écrit dans une fonction de l'expression est écrite, pas lue, comme dans une fonction du `<script>` (markWritten)
+export function analyzeSnippetOrNull(jsCode: string, key = false, script?: ReadonlyMap<string, boolean> | null, fnWrites = false): string[] | null {
   const deps = new Set<string>()
   // avec `cle` : accès calculé `$[expr]` lu, appel d'une fonction (cf. fin de la fonction)
   let reads  = false
@@ -166,8 +167,11 @@ export function analyzeSnippetOrNull(jsCode: string, key = false, script?: Reado
   } catch {
     return null
   }
+  const written = new Set<any>()
+  if (fnWrites) walk.ancestor(ast, { AssignmentExpression(a: any, _s: any, ancestors: any[]) { if (a.operator === '=' && ancestors.some((p) => /Function/.test(p.type))) markWritten(a.left, written) } })
   walk.ancestor(ast, {
     MemberExpression(node: any, _state: any, ancestors: any[]) {
+      if (written.has(node)) return
       // `!node.computed` : `$[cle]` (accès calculé) n'est PAS une state
       // var `$.cle` ; sans ce test il polluait les deps du snippet d'une var
       // fantôme `cle`. `$['x']` (Literal) était déjà exclu par le test Identifier.
@@ -602,6 +606,18 @@ function scriptFunctions(ast: any): { names: Map<string, boolean>; functions: Re
   return { names, functions: functions }
 }
 
+// cible d'une affectation simple : toute sa chaîne d'objet est écrite, pas lue (`$o.a.b = …` écrit `$o`, `$$ui.locked = …` écrit `$$ui`),
+// motifs de décomposition compris ; la clé calculée d'un maillon (`$q[$k] = …`) reste lue — corps d'une fonction du `<script>`
+// (bodyReads), fonction écrite dans l'expression d'une attache, d'une prop de composant, d'un `:emit` ou d'un `{const}` (analyzeSnippetOrNull)
+function markWritten(target: any, written: Set<any>): void {
+  if (!target) return
+  if (target.type === 'MemberExpression') for (let m = target; m?.type === 'MemberExpression'; m = m.object) written.add(m)
+  else if (target.type === 'ArrayPattern') for (const e of target.elements) markWritten(e, written)
+  else if (target.type === 'ObjectPattern') for (const p of target.properties) markWritten(p.type === 'RestElement' ? p.argument : p.value, written)
+  else if (target.type === 'AssignmentPattern') markWritten(target.left, written)
+  else if (target.type === 'RestElement') markWritten(target.argument, written)
+}
+
 // lectures BRUTES du corps d'une fonction du `<script>` (`tout`), comme celles d'une méthode (methodsRaw, analyze()) — `$.x`,
 // magasin, marqueur '@nom' d'une méthode appelée — avec ses marqueurs '%nom' (fonction du script appelée ou passée en valeur,
 // nameMark) ; sans `tout`, ces marqueurs seuls (corps d'une méthode, dont le reste est déjà relevé). Toute la chaîne d'objet
@@ -612,15 +628,7 @@ function bodyReads(fnNode: any, script: ReadonlyMap<string, boolean>, all: boole
   const clean   = functionScope(fnNode)
   const written = new Set<any>()
   if (fnNode.body?.type === 'BlockStatement') for (const name of blockScope(fnNode.body.body).keys()) clean.set(name, 'var')
-  const write = (target: any): void => {
-    if (!target) return
-    if (target.type === 'MemberExpression') for (let m = target; m?.type === 'MemberExpression'; m = m.object) written.add(m)
-    else if (target.type === 'ArrayPattern') for (const e of target.elements) write(e)
-    else if (target.type === 'ObjectPattern') for (const p of target.properties) write(p.type === 'RestElement' ? p.argument : p.value)
-    else if (target.type === 'AssignmentPattern') write(target.left)
-    else if (target.type === 'RestElement') write(target.argument)
-  }
-  if (all) walk.simple(fnNode.body, { AssignmentExpression(a: any) { if (a.operator === '=') write(a.left) } })
+  if (all) walk.simple(fnNode.body, { AssignmentExpression(a: any) { if (a.operator === '=') markWritten(a.left, written) } })
   walk.ancestor(fnNode.body, {
     MemberExpression(m: any, _s: any, anc: any[]) {
       if (!all || written.has(m)) return
@@ -1339,18 +1347,31 @@ export class Analyzer {
    * fonction du `<script>` du même nom n'est pas celle qu'appelle l'expression, ses lectures ne comptent pas. `attach` : l'expression
    * est celle d'une attache, qui suit les méthodes qu'elle appelle par `methodReads` et une fonction du `<script>` qu'elle appelle
    * comme une méthode (`attachReads`) */
-  getEffectVars(snippetCode: string, masks?: ReadonlySet<string> | null, attach = false): string[] {
+  getEffectVars(snippetCode: string, masks?: ReadonlySet<string> | null, attach = false, fnWrites = attach): string[] {
     const rawNames = masks && masks.size > 0 ? this.snippetNames.get(snippetCode) : undefined
     const masked   = (d: string): boolean => (d[0] === '%' || d[0] === '!') && masks!.has(d.slice(1))
+    // attache, prop d'un composant, `:emit`, `{const}` (`fnWrites`) : la cible d'un `=` simple dans une de leurs fonctions n'est pas une
+    // lecture ; dépendances brutes relues sans elle quand l'expression en écrit une, celles du lot sinon
+    const own = fnWrites ? this.withoutFunctionWrites(snippetCode) : null
     // attache : ses dépendances brutes relues, marqueurs des noms du script compris (snippetNames), hors des noms masqués et des
     // fonctions du script qu'elle passe seulement en valeur
     if (attach && this.templateReads) {
-      const deps   = this.snippetNames.get(snippetCode) ?? analyzeSnippet(snippetCode, true)
+      const deps   = own ?? this.snippetNames.get(snippetCode) ?? analyzeSnippet(snippetCode, true)
       const called = deps.some((d) => d[0] === '%') ? calledScriptNames(snippetCode, this.scriptNames!) : null
       return this.resolveSnippetDeps(deps.filter((d) => !(masks && masks.size > 0 && masked(d)) && !(called && d[0] === '%' && !called.has(d.slice(1)))), true)
     }
+    if (own) return this.resolveSnippetDeps(own.filter((d) => !(masks && masks.size > 0 && masked(d))))
     if (rawNames && rawNames.some(masked)) return this.resolveSnippetDeps(rawNames.filter((d) => !masked(d)))
     return this.batchVarsCache.get(snippetCode) ?? []
+  }
+
+  /** Dépendances brutes de l'expression sans la cible d'un `=` simple écrit dans une de ses fonctions, ou `null` quand elle n'en écrit
+   * aucune : rien à retirer, celles du lot valent */
+  private withoutFunctionWrites(snippetCode: string): string[] | null {
+    if (!/[^=!<>]=(?![=>])/.test(snippetCode)) return null
+    const lean = analyzeSnippetOrNull(snippetCode, true, this.scriptNames, true)
+    const full = this.snippetNames.get(snippetCode) ?? analyzeSnippet(snippetCode, true, this.scriptNames)
+    return lean !== null && lean.length < full.length ? lean : null
   }
 
   /** Noms du premier niveau du `<script>` que l'expression appelle sans que l'analyse sache les lire ('!nom', cf.

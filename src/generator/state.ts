@@ -363,7 +363,9 @@ export class CompilerState {
    * ('texte #$exemple') y est neutralisé (maskNonCode) avant extraction — sinon fausse
    * dépendance silencieuse (effet réabonné à une var jamais lue). */
   // `attach` : l'expression est celle d'une attache, qui suit ses méthodes et ses fonctions du <script> comme des méthodes (cf. Analyzer.getEffectVars)
-  getEffectVars(expr: string | null | undefined, isRawText = false, attach = false): string[] {
+  // `fnWrites` : ce qu'une fonction de l'expression écrit par un `=` simple n'est pas une lecture (attache, prop d'un composant, `:emit`,
+  // `{const}`, cf. Analyzer.getEffectVars)
+  getEffectVars(expr: string | null | undefined, isRawText = false, attach = false, fnWrites = attach): string[] {
     const raw = (expr ?? '').toString().trim()
     if (raw === '') return []
     // même conversion Coffee `"...#{X}..."` →
@@ -575,7 +577,7 @@ export class CompilerState {
       const line = typedLine('reactivity', t('generator.script-function-unreadable', { expr: raw, name: name, moduleHint }), this.lint)
       if (line !== null) printDiagnostic(line, this.colorsEnabled)
     }
-    return this.analyzer?.getEffectVars?.(cleanCodeForAst, masks, attach) ?? []
+    return this.analyzer?.getEffectVars?.(cleanCodeForAst, masks, attach, fnWrites) ?? []
   }
 
   /** Enregistre un code d'update pour chaque var de la liste `vars`.
@@ -673,8 +675,8 @@ export function genId(prefix: string): string {
 }
 
 /** Récupère la closure des state vars dont dépend une expression (V2). */
-export function getEffectVars(expr: string | null | undefined, isRawText = false, attach = false): string[] {
-  return currentState().getEffectVars(expr, isRawText, attach)
+export function getEffectVars(expr: string | null | undefined, isRawText = false, attach = false, fnWrites = attach): string[] {
+  return currentState().getEffectVars(expr, isRawText, attach, fnWrites)
 }
 
 /** Enregistre un code dans le dispatch direct (V2). */

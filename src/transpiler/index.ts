@@ -78,7 +78,7 @@ import { chainSourceMaps, shiftGeneratedPosition, finalizeSourceMap, chainOverMa
 import { MASK_STRINGS_AND_COMMENTS_RE, lintSingletonConsume, lintImportDollarName, lintEffectTopLevel, lintEffectHandler, lintEffectOldName, lintEmitInModule, lintOnUrlChangeLegacy, parseModuleAst, lintUndeclaredTopLevelAssignment, collectInstanceProps, collectPreventingNames, collectHandlerInstanceProps, lintElementPropertyAtConstruction, sourceLineOf, lintNoRawImport, INLINE_ARROW_CIVET_RE, checkInlineHandlers, lintHandlerSelfRefDeclaration, lintHandlerBareMethod, checkHandlerReferences, maskDocBlocks, maskStringsAndComments } from './lint.js'
 import { browserGlobals, warnAboutLocals } from './handler-globals.js'
 import { applyCivetDialectSugar, singletonsDeclares, applyMjsSugarToScript, writesInFunctions } from './sugar.js'
-import { collectBuildChecks, scriptRoutes, scriptRouteTargets, templateViews, type BuildChecks, type I18nKeySeen } from './build-checks.js'
+import { collectBuildChecks, scriptRoutes, scriptRouteTargets, templateViews, unknownMethodCalls, unreadMembers, type BuildChecks, type I18nKeySeen } from './build-checks.js'
 import { loadSites } from './load-sites.js'
 import { awaitDerived } from './await-derived.js'
 import { unescapeMu } from './mu-escapes.js'
@@ -566,6 +566,8 @@ function withTemplateLine<T>(build: () => T, template: string, firstLine: number
     if ((e as any)?.mjsComputedKey) throw locateComputedKey(e, includedHtml, places, firstLine, where)
     if ((e as any)?.mjsQuote) throw locateQuote(e, includedHtml, places, firstLine, where)
     if ((e as any)?.transitionCallback) throw locateCallback(e, includedHtml, places, firstLine, moduleName, where)
+    // `$x = $x` dans une fonction que confie une attache, une prop, `:emit` ou un `{const}` (cf. functionWrites) : à sa place, comme dans un gestionnaire
+    if ((e as any)?.mjsSelfWrite) throw locateSelfAssignment(e, includedHtml, places, firstLine, where)
     if (Number((e as any)?.mjsLine ?? (e as any)?.cause?.mjsLine) > 0) throw partialEffect(e, includedHtml, places)
     if (!(e instanceof ParamReadOtherwiseError) || e.expression === undefined) throw e
     const mask = maskCommentsInHtml(template)
@@ -804,6 +806,9 @@ export interface TranspileOpts {
   /** pages d'une table de routes (option d'appli `routes.preload`, mjs.config.json) : 'on' toutes demandées au montage du composant
    *  qui porte la table, 'idle' (défaut) confiées au routeur qui les charge au repos après l'affichage, 'off' chacune à sa première visite */
   routesPreload?: 'on' | 'idle' | 'off'
+  /** pages sorties du préchargement (option d'appli `routes.preloadExcept`, mjs.config.json), sous 'idle' comme sous 'on' : une page de la
+   *  table dont le nom est listé (tel que la table l'écrit, `mjs-` devant permis), ou commence par une entrée suivie de `*`, ne part qu'à sa visite */
+  routesPreloadExcept?: string[]
   /** Langage par défaut pour <script> sans `lang=`. */
   defaultScriptLang?: SupportedLang
   /** Grammaire du gabarit : `'civet'`, la seule (défaut) ; `'js'`, l'ancienne grammaire, est refusée (le gabarit se lit toujours en
@@ -2156,8 +2161,17 @@ function tagWords(out: string): string {
   // :viewTransition="nom" (guillemets ou non). La forme NUE — SEULE, sans nom
   // — n'a plus d'effet propre sur une <@view> : elle n'existe plus qu'à la racine d'un module
   // (directives.ts, forme 'on' inchangée là-bas).
+  // la balise se lit attribut par attribut : une valeur écrite après un `=` (blancs permis autour, comme ATTR_OPEN_RE),
+  // entre guillemets ou entre accolades (`title='a > b'`, `data-x={n > 0}`), se saute d'un bloc, son `>` ne referme pas la
+  // balise — sinon le mot restait sur la vue, et la règle des balises ordinaires, plus bas, en faisait un nom de morph ou
+  // un refus qui n'est pas celui de la vue ; ailleurs un guillemet ou une accolade est un caractère simple
+  // (`title=l'accueil`, `data-x=a{b`) et un `=` dont la valeur n'est pas refermée se lit seul ; une valeur entre accolades
+  // s'arrête à la première accolade, ouvrante ou fermante : un `={` sans fermant ne fait pas relire la balise jusqu'au
+  // bout ; une expression `{…}` sans nom, ou qui contient d'autres accolades, se lit caractère par caractère, son `>`
+  // referme la balise ; à chaque caractère une seule façon d'avancer, aucun retour en arrière qui se multiplie
+  const closedValue = String.raw`\s*(?:"[^"]*"|'[^']*'|\{[^{}]*\})`
   out = out.replace(
-    new RegExp(String.raw`(<@view\b[^>]*?)[ \t]+` + SIGN_RE + String.raw`(viewTransition)(\.[a-zA-Z][a-zA-Z0-9:_-]*(?:[ \t]*=[ \t]*\{[^}]*\})?|=(?:"[^"]*"|'[^']*'|[^\s>]*))?(?=[\s/>])`, 'g'),
+    new RegExp(String.raw`(<@view\b(?:=` + closedValue + String.raw`|=(?!` + closedValue + String.raw`)|[^=>])*?)[ \t]+` + SIGN_RE + String.raw`(viewTransition)(\.[a-zA-Z][a-zA-Z0-9:_-]*(?:[ \t]*=[ \t]*\{[^}]*\})?|=(?:"[^"]*"|'[^']*'|[^\s>]*))?(?=[\s/>])`, 'g'),
     (_m, pre, directive, rest) => {
       const label = `${SIGN}${directive}`
       if (rest === undefined) {
@@ -3763,6 +3777,11 @@ async function transpileImpl(
     ? ''
     : `_mjsThis._mjs_storeKeys = ${JSON.stringify([...storeKeysSet])};`
 
+  // entrées de `routes.preloadExcept` qui prennent une page de la table : relevées pour la construction, qui signale celles qu'aucune
+  // table du projet ne prend (cf. collectBuildChecks)
+  const routesExceptSeen = new Set<string>()
+  // pages de la table confiées au préchargement au repos : la construction publie leurs sections de traduction (cf. pageSections, manifest.ts)
+  let routesIdleSeen: string[] = []
   // Détection router-aware : si le script pose la rune `µurlChange (path, params) ->`
   // (compilée en `this._mjs_hook('urlChange', fn)`) et/ou déclare `@routes`, le
   // composant doit être enregistré dans µ.Router pour recevoir les notifications
@@ -3783,6 +3802,9 @@ async function transpileImpl(
     // demande par le routeur, l'attente de la page suivante et la reprise d'un fichier raté (mjs_router.ts, mjs_autoloader.ts)
     const _mode           = opts.routesPreload ?? 'idle'
     let _idle: string[]   = []
+    // `routes.preloadExcept` : les entrées (nom exact, ou préfixe sous un `*` final ; `mjs-` devant retiré) qui prennent une page
+    const _except         = (opts.routesPreloadExcept ?? []).map((e) => ({ raw: e, name: e.toLowerCase().replace(/^mjs-/, '') }))
+    const _hits           = (c: string) => _except.filter((e) => e.name.endsWith('*') ? c.startsWith(e.name.slice(0, -1)) : c === e.name).map((e) => e.raw)
     // la table lue à partir de son affectation quand le script en a une : une lecture écrite plus haut (`if (this.routes[p]) …`)
     // ne prend pas sa place, ni l'accolade qui suit cette lecture
     const _assign         = jsInitBase.search(/this\.routes\s*=[^=]/)
@@ -3799,10 +3821,14 @@ async function transpileImpl(
         for (const _m of jsInitBase.slice(_open, _end + 1).matchAll(/:\s*['"]([a-z][a-z0-9-]*)['"]/g)) {
           _comps.add(_m[1])
         }
-        if (_mode === 'on') for (const _c of _comps) jsInitBase += `\nµ.Autoloader?.load?.('mjs-${_c}');`
-        else _idle = _mode === 'off' ? [] : [..._comps]
+        // une page listée dans `routes.preloadExcept` ne part qu'à sa visite, sous 'on' comme sous 'idle'
+        for (const _c of _comps) for (const _e of _hits(_c)) routesExceptSeen.add(_e)
+        const _kept = [..._comps].filter((_c) => _hits(_c).length === 0)
+        if (_mode === 'on') for (const _c of _kept) jsInitBase += `\nµ.Autoloader?.load?.('mjs-${_c}');`
+        else _idle = _mode === 'off' ? [] : _kept
       }
       jsInitBase += `\nµ._mjs_routesIdle?.(${JSON.stringify(_idle)});`
+      routesIdleSeen = _idle
     }
   }
 
@@ -3867,6 +3893,19 @@ async function transpileImpl(
       const target = affect?.type === 'AssignmentExpression' ? affect.left : null
       if (target?.type !== 'MemberExpression' || target.object?.type !== 'ThisExpression' || !/^_gl_/.test(target.property?.name ?? '')) continue
       if (affect.right?.type === 'ArrowFunctionExpression') lintHandlerBareMethod(scriptJs.slice(affect.right.start, affect.right.end), analyzer.methodNames, visibleNames, moduleName, bareMethodsSaid, opts.lint, colorsEnabled, handlerLine)
+    }
+  }
+
+  // appel `@nom(` du gabarit vers une méthode que rien ne donne au composant : averti une fois par nom, à sa première ligne, la
+  // construction passe (cf. unknownMethodCalls) ; le script n'est relu que pour un appel qui reste, et rien n'est dit quand le composant
+  // peut tenir un membre que la construction ne lit pas (cf. unreadMembers)
+  const unknownCalls = unknownMethodCalls(includedHtml, analyzer.methodNames)
+  if (unknownCalls.length > 0 && !unreadMembers(jsInitBase, sharedInitAst, [script.raw, moduleSection.raw], new Set(Object.keys(opts.classes ?? {})))) {
+    const instanceProps = new Set(collectInstanceProps(scriptAst))
+    for (const call of unknownCalls) {
+      if (instanceProps.has(call.name)) continue
+      const warning = typedLine('methodUnknown', t('transpiler.method-unknown', { moduleName, line: citeHtmlLine(call.line), name: call.name }), opts.lint)
+      if (warning !== null) sections.warnings.push(warning)
     }
   }
 
@@ -4392,6 +4431,9 @@ async function transpileImpl(
       scriptRouteTargets: routeTargetsScript,
       views:         templateViews(html),
       routeTargets:  routesSections.map(rs => ({ name: rs.target, line: rs.line ?? 1 })),
+      exceptHits:    [...routesExceptSeen],
+      idlePages:     routesIdleSeen,
+      sections:      [i18nSection, ...i18nMore].filter((s): s is string => typeof s === 'string'),
     })
   }
   catch {

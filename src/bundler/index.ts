@@ -32,7 +32,7 @@ import { tagsOf, readComponent, nameOf } from '../transpiler/template-tree.js'
 import { scanEffectImages, imageCall, type EffectImage } from '../transpiler/effect-images.js'
 import { getAdapter } from '../languages/index.js'
 import { ParamReadOtherwiseError } from '../languages/civet-params.js'
-import { esbuiltText, minifyJs, stripMsgFallbacks, collectInstanceNames, reserveMangleNames, reserveDataMarkers, CORE_HELPER_NAMES, CORE_API_NAMES, PLATFORM_NAMES, TRACE_READ_MESSAGES, levelCutsTraces, runtimeCallsCut, messagesWithoutTraces, messagesWithoutDevBlocks, traceMessages, traceKeysIn } from './minify.js'
+import { esbuiltText, minifyJs, frozenMangleCache, FrozenNameCreatedError, stripMsgFallbacks, collectInstanceNames, reserveMangleNames, reserveDataMarkers, CORE_HELPER_NAMES, CORE_API_NAMES, PLATFORM_NAMES, TRACE_READ_MESSAGES, levelCutsTraces, runtimeCallsCut, messagesWithoutTraces, messagesWithoutDevBlocks, traceMessages, traceKeysIn, type MinifyResult } from './minify.js'
 import { readImageSize, generateVariants, animatedKind, sharpVersions, imageIndexKey, readIndexedVariants, parseImageIndex, isImageIndex, serializeImageIndex, type GeneratedVariant, type IndexedVariant, type VariantRequest } from './image.js'
 import { shiftGeneratedPosition, chainOverMap } from '../transpiler/source-map-chain.js'
 import { oneByteSource } from './one-byte.js'
@@ -190,6 +190,11 @@ import { freeReads, freeAssignments } from '../transpiler/timers.js'
 const _totalGb = totalmem() / 1024 / 1024 / 1024
 const _maxWorkers = _totalGb < 8 ? 2 : _totalGb < 16 ? 4 : Math.min(8, cpus().length)
 const PARALLEL_LIMIT = Math.max(2, _maxWorkers)
+// modules de script, classes et bibliothèques : au premier ouvrier du pool seulement (cf. WorkerPool.submit). Leur compilation (Civet)
+// laisse sa mémoire dans l'ouvrier qui l'a faite : répartie sur tous, elle grossissait chacun d'eux et le pic d'une grosse construction
+// montait d'un cinquième à un tiers (grosse application, 8 ouvriers) ; sur un seul, encore de 7 à 12 % : `mjs build` et `mjs check` les gardent
+// au fil principal (cf. compileScriptModuleCold)
+const MODULE_WORKERS = 1
 
 // Seuil en DESSOUS duquel la transpilation se fait dans le processus principal, sans
 // aucun thread : un thread coûte ~570 ms de chargement (paquet worker, sass, civet) et le
@@ -267,6 +272,9 @@ export interface BundlerOpts {
   /** pages d'une table de routes (`routes.preload` de mjs.config.json) : 'on' toutes demandées au montage du composant qui porte la
    *  table, 'idle' (défaut) chargées au repos après l'affichage, 'off' chacune à sa première visite */
   routesPreload?: 'on' | 'idle' | 'off'
+  /** pages qui ne partent qu'à leur visite (`routes.preloadExcept` de mjs.config.json), sous 'idle' comme sous 'on' : nom du composant tel
+   *  que la table l'écrit, `mjs-` devant permis, ou préfixe suivi de `*` (cf. TranspileOpts.routesPreloadExcept) */
+  routesPreloadExcept?: string[]
   /** composants écrits seulement sous une branche fermable (`blocks.preload` de mjs.config.json) : 'idle' (défaut) préchargés au repos
    *  après l'événement load, 'off' demandés à l'ouverture de leur branche, 'on' préchargés au démarrage avec leur parent (cf. writeManifest) */
   blocksPreload?: 'idle' | 'on' | 'off'
@@ -302,8 +310,9 @@ export interface BundlerOpts {
   prune?: boolean
   /** `true` (`mjs build --cache`) : ce que la construction compile est gardé dans `<projet>/node_modules/.cache/mjs/build/`, et la
    *  suivante ne recompile que les fichiers changés (cf. Bundler.loadDiskCache). En production aussi : un fichier repris garde les noms
-   *  courts qu'une construction complète lui donnerait (cf. Bundler.flushPendingMinifyTasks). */
-  cache?: boolean
+   *  courts qu'une construction complète lui donnerait (cf. Bundler.flushPendingMinifyTasks). `'rebuild'` (`mjs build --cache=rebuild`) :
+   *  le cache n'est pas lu, tout est recompilé, puis il est réécrit sous la même clé ; la construction suivante avec `true` en repart. */
+  cache?: boolean | 'rebuild'
   /**
    * LEGACY (interne, tests/CI) — « build de prod minifié » d'un bloc : équivaut à
    * `env: 'prod'` + `minify: true`, et cède devant l'un ou l'autre s'il est posé.
@@ -1056,6 +1065,7 @@ const DISK_CACHE_SKIPS = {
   'settings':     'bundler.index.cache-reason-settings',
   'unreadable':    'bundler.index.cache-reason-unreadable',
   'node-modules': 'bundler.index.cache-reason-node-modules',
+  'rebuild':      'bundler.index.cache-reason-rebuild',
 } as const
 type DiskCacheSkip = keyof typeof DISK_CACHE_SKIPS
 /** empreintes qui composent la clé du cache sur disque, gardées pour dire ce qui a changé quand la clé n'a pas de fichier */
@@ -1072,10 +1082,72 @@ interface DiskCacheFile {
   names:      string[]
   /** production : la place de chaque fichier dans la suite des minifications (cf. Bundler.flushPendingMinifyTasks) */
   trail?:     [string, MangleStep][]
+  /** lectures rapides des sources (cf. Bundler.scanSource) : `[clé, date en ns, taille, relevé]` */
+  scans?:     [string, string, number, unknown][]
+  /** empreintes des dépendances (cf. Bundler.depDigest) : `[chemin, date en ns, taille, empreinte]` */
+  digests?:   [string, string, number, string][]
 }
 /** un fichier dans la suite des minifications d'une construction de production : l'empreinte du cache des noms courts juste avant lui,
  *  les noms qu'il y a ajoutés, et le nom court de chaque propriété `_mjs_*` qu'il cite */
 interface MangleStep { before: string; delta: Record<string, string | false>; uses: Record<string, string | false> }
+
+// propriétés `_mjs_*` du code à une place de propriété : après un point (`a._mjs_x`, `a?._mjs_x`), clé d'objet ou de déstructuration
+// (`{ _mjs_x: … }`, `{ _mjs_x }`, `{ a, _mjs_x, b }`), membre de classe ou d'objet (`get _mjs_x()`, `_mjs_x = …`, `_mjs_x() {`, champ
+// nu), en début de ligne après une valeur quand le point-virgule manque (`a = 1` puis `_mjs_x = 2`) ; un nom lié dans le code (`const`,
+// `let`, `var`, `function`, `catch`, paramètre de `=>`) n'est pas relevé à une place de variable, ni dans une liste entre parenthèses
+// ou crochets. Dans le doute, relevé : une unité dont un nom relevé manque au cache des noms garde son tour ; un nom que le relevé ne
+// voit pas (séquence d'échappement…) ne coûte qu'un rejeu de sa minification (cf. flushPendingMinifyTasks)
+const PROPERTY_NAME = /(?<![\p{ID_Continue}$\u200c\u200d#\\])_mjs_[\p{ID_Continue}$\u200c\u200d]*/gu
+const BOUND_NAME    = /(?:(?<![\p{ID_Continue}$])(?:const|let|var|function)\s+|(?<![\p{ID_Continue}$])catch\s*\(\s*)(_mjs_[\p{ID_Continue}$\u200c\u200d]*)|(_mjs_[\p{ID_Continue}$\u200c\u200d]*)\s*=>/gu
+const LAST_WORD     = /[\p{ID_Continue}$]+$/u
+const LINE_BREAK    = /[\n\r\u2028\u2029]/
+const VALUE_END     = /[\p{ID_Continue}$)\]'"`]/u
+// forme abrégée d'un nom lié au milieu d'une liste (`, _mjs_x,`) : relevée, sauf dans une liste entre parenthèses ou crochets (accolade
+// ouvrante la plus proche, hors `import { … }` et `export { … }`) ; liste trop longue pour être remontée : relevée
+const inBraces = (code: string, from: number): boolean => {
+  const stop = Math.max(-1, from - 10_000)
+  let depth  = 0
+  for (let k = from; k > stop; k--) {
+    const c = code.charAt(k)
+    if (c === ')' || c === ']' || c === '}') depth++
+    else if (c === '(' || c === '[' || c === '{') {
+      if (depth > 0) depth--
+      else return c === '{' && !/(?<![\p{ID_Continue}$])(?:import|export)\s*$/u.test(code.slice(Math.max(0, k - 8), k))
+    }
+  }
+  return stop >= 0
+}
+const propertyNames = (code: string): string[] => {
+  const bound = new Set<string>()
+  for (const m of code.matchAll(BOUND_NAME)) {
+    const name = m[1] ?? m[2]
+    if (name !== undefined) bound.add(name)
+  }
+  const found = new Set<string>()
+  for (const m of code.matchAll(PROPERTY_NAME)) {
+    const name = m[0]
+    if (found.has(name)) continue
+    let i = (m.index ?? 0) - 1
+    let j = (m.index ?? 0) + name.length
+    while (i >= 0 && /\s/.test(code.charAt(i))) i--
+    while (j < code.length && /\s/.test(code.charAt(j))) j++
+    const before = code.charAt(i)
+    const after  = code.charAt(j)
+    const word   = LAST_WORD.exec(code.slice(Math.max(0, i - 7), i + 1))?.[0] ?? ''
+    const start  = before === '' || before === '{' || before === '}' || before === ';'
+    // début de ligne après une valeur, point-virgule absent : membre de classe ou instruction neuve ; fin de ligne ou de bloc juste
+    // après le nom : champ sans valeur
+    const fresh  = VALUE_END.test(before) && LINE_BREAK.test(code.slice(i + 1, m.index ?? 0))
+    const ends   = after === ';' || after === '}' || after === '' || LINE_BREAK.test(code.slice((m.index ?? 0) + name.length, j))
+    const list   = before === '{' || before === ','
+    const assign = after === '=' && code.charAt(j + 1) !== '=' && code.charAt(j + 1) !== '>'
+    const member = word === 'get' || word === 'set' || word === 'static' || word === 'async' || before === '*'
+    const field  = !bound.has(name) && (((after === '(' || assign) && (start || fresh || before === ',')) || (ends && (start || fresh)))
+    const short  = list && (after === '}' || after === ',') && (!bound.has(name) || before === '{' || after === '}' || inBraces(code, i - 1))
+    if ((before === '.' && code.charAt(i - 1) !== '.') || (list && after === ':') || short || member || field) found.add(name)
+  }
+  return [...found]
+}
 
 // propriétés `_mjs_*` qu'un code non minifié peut citer ; relevé large (chaînes et commentaires compris) : un nom de trop ne fait que
 // refuser une reprise
@@ -2207,10 +2279,74 @@ interface CitedError {
 /** une construction (un appel de compile()) : ses compilations de modules de script, par fichier — un module importé par un
  *  composant, puis repris avec les autres modules, ne s'y compile qu'une fois — et ses erreurs citées, par fichier d'origine et
  *  texte (cf. pushCompileError). Deux compile() simultanés sur le même Bundler ont chacun la sienne */
+/** la partie pure de la compilation d'un module de script ou d'une classe (cf. Bundler.scriptModuleWork) : tout ce qu'elle lit de
+ *  l'état du Bundler ; `moduleName` nomme la tâche dans les lignes de la réserve d'ouvriers (nouvel essai, repli) */
+export interface ScriptModuleMsg {
+  type:       'script-module'
+  id:         number
+  moduleName: string
+  filePath:   string
+  ext:        ModuleExt
+  /** son texte, tel que readScriptModule le rend (une classe : relu par l'arbre de Civet, cf. classLayout) */
+  src:        string
+  sourceDir:  string
+  sigil:      BundlerOpts['sigil']
+  classes:    Record<string, string>
+  typeDefs:   Record<string, RuleAst>
+  typesText:  boolean | 'names'
+  /** classe globale : ses membres (cf. classLayout) */
+  members:    string[] | undefined
+  lint:       BundlerOpts['lint']
+  reffetsAll: boolean
+  lang:       'fr' | 'en'
+}
+
+/** les deux effets de la partie pure (cf. scriptModuleWork) : une ligne d'avertissement, la sortie pour Node d'une classe */
+interface ScriptModuleEffects {
+  print:     (line: string) => void
+  nodeClass: (text: string) => void
+}
+
+/** ce que la partie pure rend à la suite de la compilation, dans le fil principal (cf. compileScriptModuleCold) */
+interface ScriptModuleWork {
+  js:               string
+  ajaxInText:       string[]
+  ajaxUsed:         boolean
+  nodeClass:        string | null
+  fileAnims:        string[]
+  fileDefinedAnims: string[]
+}
+
+/** la partie pure faite hors de son Bundler (cf. scriptModuleFromMsg) : ses effets gardés dans l'ordre, puis son résultat ou son refus —
+ *  une erreur passe par son message et sa pile, une autre valeur levée telle quelle */
+export interface ScriptModuleDone {
+  printed:   string[]
+  nodeClass: string | null
+  work?:     ScriptModuleWork
+  error?:    { message: string, stack?: string } | { value: unknown }
+}
+
 interface BuildRun {
   moduleCompiles: Map<string, Promise<string>>
+  /** sortie de chaque composant compilé, par fichier et nom imposé (cf. compileMjs) : jamais compilé deux fois dans une construction */
+  doneComponents: Map<string, string>
   citedErrors:    Map<string, CitedError>
+  /** dossiers parcourus, par chemin (cf. Bundler.findFiles) */
+  walks:          Map<string, DirWalk>
+  /** textes des sources lus, par chemin (cf. Bundler.sourceText) */
+  texts:          Map<string, SourceText>
+  /** étape des modules, par les ouvriers : les lignes gardées de chaque module, par chemin (cf. inFileOrder) */
+  moduleLines?:   Map<string, string[]>
+  /** avant cette étape, par les ouvriers (un module demandé par un composant) : ses lignes gardées, par chemin (cf. printHeldLines) */
+  heldLines:      Map<string, string[]>
 }
+
+/** un dossier parcouru une fois par construction (cf. Bundler.findFiles) : sa racine réelle, ses fichiers dans l'ordre du parcours, la
+ *  cible réelle de chacun (lue à la première liste qui le garde, null si elle a disparu) et le lien de dossier sorti de la racine qui a
+ *  arrêté le parcours */
+interface DirWalk { root: string; files: string[]; real: Map<string, string | null>; escape: { link: string, target: string } | null }
+/** texte d'une source lu une fois par construction (cf. Bundler.sourceText), avec la date et la taille relevées par la lecture rapide qui l'a lu */
+interface SourceText { text: string; mtimeNs?: bigint; size?: bigint }
 
 export class Bundler {
   /** registre des variables de thème — racine du projet, capturée UNE FOIS à la construction (le
@@ -2318,6 +2454,8 @@ export class Bundler {
   reffetsAll: boolean
   /** cf. BundlerOpts.routesPreload */
   routesPreload: BundlerOpts['routesPreload']
+  /** cf. BundlerOpts.routesPreloadExcept */
+  routesPreloadExcept: BundlerOpts['routesPreloadExcept']
   /** cf. BundlerOpts.blocksPreload, défaut appliqué : 'idle' */
   blocksPreload: NonNullable<BundlerOpts['blocksPreload']>
   /** cf. BundlerOpts.proxy : `proxy: false`, objets de l'état rangés tels quels */
@@ -2393,6 +2531,8 @@ export class Bundler {
    *  `compile()` (phase A), watch compris : un projet qui grandit au-delà du seuil
    *  repasse aux threads au tour suivant. */
   private inlineTranspile = false
+  /** modules de script, classes et bibliothèques compilés ici même au-dessus du seuil aussi : `mjs build`, `mjs check` (cf. compileScriptModuleCold) */
+  private inlineScriptModules = false
   cache: Map<string, CacheEntry>
   manifest: Record<string, string>
   /** Pour chaque clé du manifest, le chemin du source qui l'a écrite. Sert à
@@ -2596,12 +2736,14 @@ export class Bundler {
    * d'achèvement réel (parallélisme, non déterministe) déciderait quelle unité réserve en
    * premier le nom court d'une propriété `_mjs_*` — deux builds identiques en source
    * produiraient alors des composants (et un cœur minifié après eux) byte-DIFFÉRENTS.
-   * Chaque tâche ici garde tout ce qu'il faut pour minifier et compléter l'unité ; vidée et
-   * exécutée par `flushPendingMinifyTasks()`, dans un ORDRE TRIÉ stable, SÉQUENTIELLEMENT.
+   * Chaque tâche ici garde tout ce qu'il faut pour minifier (`minify`, avec une copie figée du cache ou le cache
+   * lui-même) et compléter l'unité (`finish`) ; vidée et exécutée par `flushPendingMinifyTasks()`, dans un ORDRE
+   * TRIÉ stable : les noms courts y sont créés dans cet ordre, une unité à la fois, les autres minifiées ensemble.
+   * `file` : la source de l'unité, sa place dans la suite des minifications (cf. noteMangleStep).
    * `names` : noms courts que l'unité peut porter par nom sur une instance, relevés sur son code
    * NON minifié (vide hors minification) — réservés AVANT la première minification du tour
    * (cf. reserveInstanceNames()). */
-  private pendingMinifyTasks: { stem: string; names: string[]; uses?: string[]; run: () => Promise<void> }[] = []
+  private pendingMinifyTasks: { stem: string; file?: string; names: string[]; uses?: string[]; props?: string[]; minify: (names?: Record<string, string | false>) => Promise<MinifyResult>; finish: (minified: MinifyResult) => void }[] = []
   usedAnimations: Set<string>
   /** transitions hors bibliothèque écrites avec un réglage sans nom, fraîches ET cache-hit, avec les fichiers où leur directive peut s'écrire (le
    * composant et ses partiels) : compile() juge leur nom en fin de tour et ne cherche la directive fautive que dans ces fichiers */
@@ -2825,9 +2967,11 @@ export class Bundler {
    * chaque compile(), comme `emittedThisCompile`. */
   private cacheHitsThisCompile = 0
   /** cache sur disque (`cache: true`, cf. loadDiskCache) : son dossier, vide tant qu'il n'est pas lu ou s'il est écarté */
-  private diskCacheDir    = ''
-  private diskCacheWanted = false
-  private diskCacheLoaded = false
+  private diskCacheDir     = ''
+  private diskCacheWanted  = false
+  private diskCacheLoaded  = false
+  /** `cache: 'rebuild'` : le cache n'est pas lu, le tour le réécrit (cf. loadDiskCache) */
+  private diskCacheRebuild = false
   /** fichiers compilés à froid et unités reprises du cache ce tour-ci (ligne de bilan) */
   private diskCounts      = { cold: 0, served: 0 }
   /** raison d'un cache écarté (construction complète), null quand il a été lu */
@@ -2901,6 +3045,7 @@ export class Bundler {
     this.derived           = opts.derived === true
     this.derivedPrecise    = opts.derivedMode !== 'clock'
     this.routesPreload     = opts.routesPreload
+    this.routesPreloadExcept = opts.routesPreloadExcept
     this.blocksPreload     = opts.blocksPreload ?? 'idle'
     this.withoutProxy      = opts.proxy === false
     this.reffetsAll        = this.withoutProxy || opts.reffetsMode === 'all'
@@ -2912,7 +3057,8 @@ export class Bundler {
     this.colorsEnabled = opts.colorsEnabled ?? resolveColorsEnabled()
     this.keepFailedComponents = opts.keepFailedComponents ?? true
     this.prune = opts.prune ?? true
-    this.diskCacheWanted = opts.cache === true
+    this.diskCacheWanted  = opts.cache === true || opts.cache === 'rebuild'
+    this.diskCacheRebuild = opts.cache === 'rebuild'
     if (this.diskCacheWanted) {
       this.diskCacheOpts = opts
       try { this.diskCacheOptions = JSON.stringify({ ...opts, outputDir: undefined, manifestPath: undefined, cache: undefined }) }
@@ -3512,7 +3658,7 @@ export class Bundler {
     for (const twin of this.assetTwins(dep)) hash.update(existsSync(twin) ? '1' : '0')
     try {
       if (statSync(dep).isDirectory()) hash.update((readdirSync(dep, { recursive: true }) as string[]).sort().join('\0'))
-      else hash.update(readFileSync(dep))
+      else hash.update(this.depDigest(dep))  // son empreinte, reprise du cache sur disque aux mêmes date et taille (cf. depDigest)
     }
     catch { /* absente : ses jumeaux le disent */ }
     return hash.digest('hex').slice(0, 16)
@@ -3610,16 +3756,23 @@ export class Bundler {
     this.diskRegistryStart = existsSync(this.outputsRegistryPath()) ? readFileSync(this.outputsRegistryPath(), 'utf-8') : null
     const parts = this.diskCacheParts()
     const path  = join(this.diskCacheDir, `${this.diskCacheKey(parts)}.json`)
-    if (!existsSync(path) || this.mangleGeneration !== 0) {
-      this.diskCacheSkip = this.diskCacheMissReason(parts)
+    // `cache: 'rebuild'` : le cache n'est pas lu, tout est recompilé, et le tour le réécrit sous cette clé (cf. saveDiskCache)
+    if (this.diskCacheRebuild || !existsSync(path) || this.mangleGeneration !== 0) {
+      this.diskCacheSkip = this.diskCacheRebuild ? 'rebuild' : this.diskCacheMissReason(parts)
       return
     }
     try {
-      const text = readFileSync(path, 'utf-8')
+      // date de l'écriture du cache, relevée avant sa lecture : ce qu'il garde d'un fichier ne sert que pour une date du fichier antérieure
+      const written = statSync(path, { bigint: true }).mtimeNs
+      const text    = readFileSync(path, 'utf-8')
       const saved: DiskCacheFile = decodeDiskCache(text)
       if (saved.version !== DISK_CACHE_VERSION) throw new Error(`version ${saved.version}`)
       this.diskCacheRead = { key: basename(path), text }
       this.diskTrail = new Map(saved.trail ?? [])
+      // lectures rapides de la construction qui a écrit le cache (cf. scanSource)
+      for (const [key, mtimeNs, size, value] of saved.scans ?? []) this.diskScans.set(key, { mtimeNs: BigInt(mtimeNs), size: BigInt(size), value, before: written })
+      // empreintes des dépendances de cette construction (cf. depDigest)
+      for (const [dep, mtimeNs, size, digest] of saved.digests ?? []) this.diskDigests.set(dep, { mtimeNs: BigInt(mtimeNs), size: BigInt(size), digest: Buffer.from(digest, 'hex'), before: written })
       for (const [file, entry] of saved.entries) {
         // toujours un hit d'un tour antérieur (cf. cacheHitsThisCompile) ; noms courts réalignés sur la génération de ce processus
         entry.gen       = -1
@@ -3652,6 +3805,8 @@ export class Bundler {
       this.partialDependents = new Map()
       this.classesSig        = ''
       this.diskTrail         = new Map()
+      this.diskScans         = new Map()
+      this.diskDigests       = new Map()
       this.diskCacheRead     = null
       this.diskCacheSkip     = 'unreadable'
     }
@@ -3674,7 +3829,7 @@ export class Bundler {
   // gardé sous `files/`, puis le fichier de la clé et la trace du dernier passage (raison d'un cache écarté), chacun par un fichier
   // temporaire renommé. Le fichier de la clé n'est réécrit que si son texte change depuis sa lecture ; sinon seule sa date avance, que
   // l'élagage lit (cf. pruneDiskCache)
-  private saveDiskCache(): void {
+  private saveDiskCache(failed = false): void {
     try {
       const filesDir = join(this.diskCacheDir, 'files')
       const entries: [string, CacheEntry][] = []
@@ -3711,7 +3866,13 @@ export class Bundler {
       const dependents = [...this.partialDependents].map(([dep, parents]) => [dep, this.depStateRead(dep), [...parents]])
       const kept       = new Set(entries.map(([file]) => file))
       const trail      = [...this.mangleTrail].filter(([file]) => kept.has(file))
-      const saved      = { version: DISK_CACHE_VERSION, mangleGen: this.mangleGeneration, classesSig: this.classesSig, entries, published: [...this.publishedAssets], dependents, names: [...names], trail }
+      // lectures rapides de ce tour, dans l'ordre des clés : un tour sans changement écrit le même texte (cf. scanSource) ; un tour en échec
+      // écrit celles du cache qu'il a lu, et le laisse tel qu'avant le tour, sauf celles qu'il ne pouvait pas servir (date qui ne précède pas son écriture) :
+      // le tour en échec en avance la date, elles passeraient pour sûres
+      const scans      = [...(failed ? [...this.diskScans].filter(([, d]) => d.before === undefined || d.mtimeNs < d.before) : this.sourceScans)].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, s]) => [key, String(s.mtimeNs), Number(s.size), s.value])
+      // empreintes des dépendances de ce tour, par chemin (cf. depDigest) ; celles du cache lu pour un tour en échec
+      const digests    = [...(failed ? [...this.diskDigests].filter(([, d]) => d.before === undefined || d.mtimeNs < d.before) : this.depDigestCache)].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([dep, d]) => [dep, String(d.mtimeNs), Number(d.size), d.digest.toString('hex')])
+      const saved      = { version: DISK_CACHE_VERSION, mangleGen: this.mangleGeneration, classesSig: this.classesSig, entries, published: [...this.publishedAssets], dependents, names: [...names], trail, scans, digests }
       const text       = encodeDiskCache(saved)
       const path       = join(this.diskCacheDir, key)
       // texte identique à celui lu (ou écrit) sous cette clé : seule la date du fichier avance, l'élagage garde les clés servies le plus
@@ -3815,6 +3976,8 @@ export class Bundler {
       writeFileSync(start, this.diskMangleStart)
     }
     const full  = new Bundler({ ...this.diskCacheOpts, cache: false, outputDir: join(apart, relative(common, this.outputDir)), manifestPath: join(apart, relative(common, this.manifestPath)), urlPrefix: this.urlPrefix })
+    // ses modules de script au fil principal, comme ceux de la construction refaite plus bas (cf. compileScriptModuleCold)
+    full.inlineScriptModules = true
     let ok = false
     try {
       const stats = await full.compile()
@@ -3844,6 +4007,7 @@ export class Bundler {
       if (this.diskMangleStart !== null) writeFileSync(this.mangleCachePath, this.diskMangleStart)
       else rmSync(this.mangleCachePath, { force: true })
       const rebuilt = new Bundler({ ...this.diskCacheOpts, cache: false, outputDir: this.outputDir, manifestPath: this.manifestPath, urlPrefix: this.urlPrefix })
+      rebuilt.inlineScriptModules = true
       const again   = await rebuilt.compile()
       return { ok, line: t('bundler.index.cache-dropped', { count: gaps.length }), gaps, errors: again.errors, rebuilt, rebuiltStats: again }
     }
@@ -3864,8 +4028,15 @@ export class Bundler {
 
   async compile(): Promise<CompileStats> {
     // une construction : chaque module de script s'y compile une fois, chaque erreur s'y cite une fois ; sa mémoire lui
-    // appartient (cf. BuildRun), deux compile() simultanés sur le même Bundler ne se la partagent pas
-    return this.buildRunStorage.run({ moduleCompiles: new Map(), citedErrors: new Map() }, () => this.compileBuild())
+    // appartient (cf. BuildRun), deux compile() simultanés sur le même Bundler ne se la partagent pas ; les lignes de module encore
+    // gardées s'écrivent avant qu'elle ne rende la main, même arrêtée avant l'étape des modules (cf. printHeldLines)
+    const run: BuildRun = { moduleCompiles: new Map(), doneComponents: new Map(), citedErrors: new Map(), walks: new Map(), texts: new Map(), heldLines: new Map() }
+    try {
+      return await this.buildRunStorage.run(run, () => this.compileBuild())
+    }
+    finally {
+      this.printHeldLines(run)
+    }
   }
 
   private async compileBuild(): Promise<CompileStats> {
@@ -3882,6 +4053,11 @@ export class Bundler {
     this.mangleTrail = new Map()
     // l'état des dépendances se note à chaque tour (cf. depStateRead)
     this.depStatesRead = new Map()
+    // empreintes des dépendances du tour (cf. depDigest), lectures rapides et empreintes gardées par le cache sur disque, servies au seul tour qui le lit (cf.
+    // loadDiskCache) : remises à zéro avant sa reprise, qui lit l'état des dépendances
+    this.depDigestCache = new Map()
+    this.diskScans      = new Map()
+    this.diskDigests    = new Map()
     if (this.diskCacheWanted && !this.diskCacheLoaded) this.loadDiskCache()
     this.lintPrintedByTranspiles = 0
     this.derivedClasses = new Map()
@@ -3899,7 +4075,7 @@ export class Bundler {
     // la même taille ET la même mtime nanoseconde (rsync --times, restauration d'archive,
     // touch reposé) resservirait un contenu périmé — même bug déjà rencontré une fois,
     // reproduit pour de vrai.
-    this.depDigestCache = new Map()
+    // (remise à zéro au début du tour, avant la reprise du cache sur disque, cf. plus haut)
     // lectures rapides des sources (cf. scanSource) : celles du tour d'avant restent consultables,
     // seules celles servies CE tour-ci passent au suivant
     this.sourceScansPrev = this.sourceScans
@@ -4310,13 +4486,20 @@ export class Bundler {
     // computeVarRegistry) : les modules rendent désormais un REPÈRE, comme les composants
     // .mjs — leur compilation ne dépend d'aucune connaissance du cœur. Même protection
     // mémoire que pour les .mjs (cf. parallelMap supra). Même capture que allMjs ci-dessus
-    // (findFiles peut lever).
+    // (findFiles peut lever). Les lignes des modules déjà compilés à la demande d'un composant passent avant (cf. printHeldLines).
+    this.printHeldLines(this.buildRunStorage.getStore())
+    const ended = this.inFileOrder(scriptFiles)
     const scriptResults = await parallelMap(
       scriptFiles,
       async (file) => {
         // une classe globale (`X.class.mjs`) se compile comme un module .civet.mjs ; un module ou une bibliothèque, selon son extension (cf. moduleExtOf)
         const ext = isClassFile(file) ? '.civet.mjs' as const : moduleExtOf(file)!
-        return { file, ext, hashedPath: await this.compileScriptModule(file, ext) }
+        try {
+          return { file, ext, hashedPath: await this.compileScriptModule(file, ext) }
+        }
+        finally {
+          ended?.(file)
+        }
       },
       PARALLEL_LIMIT,
     )
@@ -4379,7 +4562,7 @@ export class Bundler {
     }
 
     // Minification DIFFÉRÉE de toutes les unités de la phase A (composants, modules cœur
-    // transitifs, modules .civet/.coffee, manifeste externe) — SÉQUENTIELLE, triée par
+    // transitifs, modules .civet/.coffee, manifeste externe) — noms courts créés dans l'ordre trié par
     // stem (cf. flushPendingMinifyTasks()) : le cœur (juste après) doit trouver le
     // mangleCache dans un état TOUJOURS identique d'un build à l'autre, peu importe l'ordre
     // réel d'achèvement des transpilations parallèles qui précèdent. Juste avant : les noms que
@@ -4675,7 +4858,7 @@ export class Bundler {
     // résolues, et les reprises encore valides (cf. saveDiskCache) —, une fois le cache des noms courts écrit (sa clé le lit) ; puis la
     // ligne de bilan. Sauf un échec dont la clé suit les noms courts : `.mangle-cache.json` est resté celui d'avant, les unités minifiées
     // pendant ce tour portent des noms qu'il n'a pas
-    if (this.diskCacheDir !== '' && !(failedWithCache && this.diskCacheKeyFollowsNames())) this.saveDiskCache()
+    if (this.diskCacheDir !== '' && !(failedWithCache && this.diskCacheKeyFollowsNames())) this.saveDiskCache(errors.length > 0)
     if (this.diskCacheWanted) this.diskCacheLine = this.diskCacheReport()
 
     // assetDirs : un même nom d'image dans deux dossiers (trié, l'ordre de compilation des composants n'y est pour rien)
@@ -4793,10 +4976,16 @@ export class Bundler {
   // --------------------------------------------------------------------------
   // flushPendingMinifyTasks() : exécute les minifications DIFFÉRÉES de `this.
   // pendingMinifyTasks` — triées par `stem` (JAMAIS l'ordre d'insertion, qui suit l'ordre
-  // d'achèvement ALÉATOIRE des workers de transpilation), SÉQUENTIELLEMENT (jamais
-  // `Promise.all` : le `mangleCache` esbuild est un état PARTAGÉ entre tous ces appels, un
-  // même déterminisme d'ORDRE D'APPEL est ce qui rend le nom court d'une propriété `_mjs_*`
-  // reproductible d'un build à l'autre). Appelée une fois à la fin de la phase A (avant que
+  // d'achèvement ALÉATOIRE des workers de transpilation). Le nom court qu'esbuild donne à une
+  // propriété `_mjs_*` neuve dépend de son fichier et du cache des noms à cet instant : une unité qui
+  // en introduit une est minifiée à son tour, seule à écrire dans le cache, dans cet ordre trié — c'est
+  // ce qui rend les noms reproductibles d'un build à l'autre. Une unité dont chaque propriété relevée
+  // (`props`) a déjà son nom n'en crée aucun : elle part tout de suite avec une copie figée du cache
+  // (cf. frozenMangleCache), son code est le même qu'à son tour. Si esbuild y crée malgré tout un nom
+  // (propriété que le relevé n'a pas vue), elle est rejouée à son rang sur le cache des noms, et une
+  // unité qui écrit dans ce cache attend d'abord le rang de celles qui la précèdent : mêmes noms
+  // qu'une construction toute en file. Chaque unité est complétée (`finish`)
+  // à son rang. Appelée une fois à la fin de la phase A (avant que
   // le cœur ne soit minifié à son tour, phase B) et une fois pour chaque vague d'unités
   // périmées recompilées en phase C (cf. emitPendingUnits()).
   // --------------------------------------------------------------------------
@@ -4829,27 +5018,105 @@ export class Bundler {
     }
     // toutes les erreurs, une par unité en échec : plusieurs partent ensemble (AggregateError), que compile() range une à une
     const fail = (): never => { throw failures.length === 1 ? failures[0] : new AggregateError(failures, failures.map(e => e instanceof Error ? e.message : String(e)).join('\n')) }
+    type Task = typeof tasks[number]
+    type Done = { minified: MinifyResult } | { error: unknown }
+    // minification d'une unité : PARALLEL_LIMIT en vol au plus (8 au plus, moins selon la mémoire, comme la réserve d'ouvriers,
+    // inactive à ce moment) — esbuild ne travaille qu'un appel par cœur à la fois, un appel de plus ne ferait que garder son texte
+    // et son arbre en mémoire ; une unité qui écrit dans le cache des noms (à son tour, rejouée) passe devant celles qui attendent.
+    // Elle est complétée à son rang dans l'ordre trié, après celles d'avant, son erreur rendue à sa place
+    const waiting: (() => void)[] = []
+    let inFlight                  = 0
+    let ranked: Promise<void>     = Promise.resolve()
+    // unités parties avec une copie figée, pas encore complétées : une unité qui écrit dans le cache des noms attend d'abord leur rang
+    let pending                   = 0
+    const trail                   = withCached && this.mangleTrailOn()
+    // empreinte du cache des noms courts, recalculée seulement quand il a pu changer : après une attente (minification, recompilation :
+    // un autre code a pu l'écrire), un rejeu qui y change un nom ou une minification rejouée ; entre deux pas sans attente, rien d'autre
+    // ne l'écrit
+    let digest: string | null     = null
+    const slot = (task: Task, names?: Record<string, string | false>): Promise<Done> => new Promise<Done>(resolve => {
+      const start = (): void => {
+        inFlight++
+        task.minify(names).then(minified => ({ minified }), (error: unknown) => ({ error })).then(result => {
+          inFlight--
+          waiting.shift()?.()
+          resolve(result)
+        })
+      }
+      if (inFlight < PARALLEL_LIMIT) start()
+      else if (names === undefined) waiting.unshift(start)
+      else waiting.push(start)
+    })
+    const launch = (task: Task, names?: Record<string, string | false>): Promise<Done> => {
+      const done = slot(task, names)
+      if (names !== undefined) pending++
+      ranked = ranked.then(() => attempt(task.stem, async () => {
+        let result = await done
+        // nom créé dans la copie figée (propriété que le relevé n'a pas vue) : l'unité est rejouée ici, à son rang, sur le cache des
+        // noms — celles d'avant complétées, aucune d'après n'y a écrit (elles attendent ce rang) — comme dans une construction toute en file
+        if ('error' in result && result.error instanceof FrozenNameCreatedError) {
+          const prior = { ...this.mangleCache }
+          result      = await slot(task)
+          digest      = null
+          if (trail && 'minified' in result) this.noteMangleStep(task, prior, mangleDigest(prior))
+        }
+        if (names !== undefined) pending--
+        if ('error' in result) {
+          if (trail && names !== undefined && task.file !== undefined) this.mangleTrail.delete(task.file)
+          throw result.error
+        }
+        task.finish(result.minified)
+      }))
+      return done
+    }
+    // noms déjà fixés : chaque propriété relevée a son nom court dans le cache ; la copie figée est refaite seulement quand le
+    // cache a grandi (une unité à son tour, un rejeu, une recompilation)
+    const together = this.shouldMinify()
+    const known    = (task: Task): boolean => together && task.props !== undefined && task.props.every(prop => Object.hasOwn(this.mangleCache, prop))
+    let frozen: Record<string, string | false> = {}
+    let frozenSize                             = -1
+    const fixed = (): Record<string, string | false> => {
+      const size = Object.keys(this.mangleCache).length
+      if (size !== frozenSize) {
+        frozen     = frozenMangleCache(this.mangleCache)
+        frozenSize = size
+      }
+      return frozen
+    }
     if (!withCached || !this.mangleTrailOn()) {
-      for (const task of tasks) await attempt(task.stem, () => task.run())
+      for (const task of tasks) {
+        if (!together) await attempt(task.stem, async () => task.finish(await task.minify()))
+        else if (known(task)) void launch(task, fixed())
+        else {
+          // à son tour, après le rang de celles d'avant (cf. launch)
+          if (pending > 0) await ranked
+          await launch(task)
+        }
+      }
+      await ranked
       if (failures.length > 0) fail()
       return
     }
-    type Task = typeof tasks[number]
     const cached = [...this.pendingUnits.values()].filter((u): u is Extract<PendingUnit, { kind: 'cached' }> => u.kind === 'cached')
     const steps: ({ stem: string, task: Task } | { stem: string, unit: Extract<PendingUnit, { kind: 'cached' }> })[] = [...tasks.map(task => ({ stem: task.stem, task })), ...cached.map(unit => ({ stem: unit.stem, unit }))].sort(byStem)
-    // empreinte du cache des noms courts, recalculée seulement quand il a pu changer : après une attente (minification, recompilation :
-    // un autre code a pu l'écrire) ou un rejeu qui y change un nom ; entre deux pas sans attente, rien d'autre ne l'écrit
-    let digest: string | null = null
     for (let i = 0; i < steps.length; i++) {
       const step   = steps[i]
+      // une unité qui peut écrire dans le cache des noms (à son tour, reprise) attend d'abord le rang de celles d'avant (cf. launch)
+      if (pending > 0 && !('task' in step && known(step.task))) await ranked
       const before = digest ??= mangleDigest(this.mangleCache)
       if ('task' in step) {
+        // noms déjà fixés : sa place dans la suite (rien d'ajouté) est notée tout de suite, notée de nouveau si elle est rejouée,
+        // retirée si la minification échoue (cf. launch) ; le cache ne change pas, l'empreinte suivante non plus
+        const task = step.task
+        if (known(task)) {
+          const names = fixed()
+          this.noteMangleStep(task, names, before, names)
+          void launch(task, names)
+          continue
+        }
         const prior = { ...this.mangleCache }
         digest      = null
-        await attempt(step.task.stem, async () => {
-          await step.task.run()
-          this.noteMangleStep(step.task, prior, before)
-        })
+        if ('minified' in (await launch(task))) this.noteMangleStep(task, prior, before)
         continue
       }
       const unit = step.unit
@@ -4865,6 +5132,8 @@ export class Bundler {
         continue
       }
       digest = null
+      // les unités d'avant d'abord complétées, comme si chacune avait eu son tour
+      await ranked
       await attempt(unit.stem, async () => {
         if (isComponentFile(unit.file)) await this.compileMjsCold(unit.file, unit.stem, undefined, { silent: true })
         else await this.recompileScriptModuleCold(unit.file, unit.stem)
@@ -4875,7 +5144,7 @@ export class Bundler {
         if (task.stem === unit.stem) {
           const again = { ...this.mangleCache }
           await attempt(task.stem, async () => {
-            await task.run()
+            task.finish(await task.minify())
             this.noteMangleStep(task, again, mangleDigest(again))
           })
         }
@@ -4883,9 +5152,14 @@ export class Bundler {
           const at = steps.findIndex((s, k) => k > i && s.stem > task.stem)
           steps.splice(at === -1 ? steps.length : at, 0, { stem: task.stem, task })
         }
-        else throw new Error(t('bundler.index.cache-order-broken', { file: relative(this.projectDir, unit.file), unit: task.stem }))
+        else {
+          // aucune minification encore en vol quand la construction s'arrête
+          await ranked
+          throw new Error(t('bundler.index.cache-order-broken', { file: relative(this.projectDir, unit.file), unit: task.stem }))
+        }
       }
     }
+    await ranked
     if (failures.length > 0) fail()
   }
 
@@ -4895,14 +5169,15 @@ export class Bundler {
   }
 
   // la place d'un fichier minifié dans la suite : l'empreinte du cache des noms avant lui, ce qu'il y a ajouté, le nom court de chaque
-  // propriété `_mjs_*` relevée dans son code (une propriété minifiée est toujours dans le cache après sa minification)
-  private noteMangleStep(task: { stem: string, uses?: string[] }, prior: Record<string, string | false>, before: string): void {
-    const file = this.pendingUnits.get(task.stem)?.file
+  // propriété `_mjs_*` relevée dans son code (une propriété minifiée est toujours dans le cache après sa minification) ; `after` :
+  // le cache après lui (la copie figée qu'il a reçue, quand ses noms étaient déjà fixés)
+  private noteMangleStep(task: { stem: string, file?: string, uses?: string[] }, prior: Record<string, string | false>, before: string, after = this.mangleCache): void {
+    const file = task.file ?? this.pendingUnits.get(task.stem)?.file
     if (task.uses === undefined || file === undefined) return
     const delta: Record<string, string | false> = {}
     const uses: Record<string, string | false>  = {}
-    for (const [prop, short] of Object.entries(this.mangleCache)) if (prior[prop] !== short) delta[prop] = short
-    for (const prop of task.uses) if (prop in this.mangleCache) uses[prop] = this.mangleCache[prop]
+    for (const [prop, short] of Object.entries(after)) if (prior[prop] !== short) delta[prop] = short
+    for (const prop of task.uses) if (prop in after) uses[prop] = after[prop]
     this.mangleTrail.set(file, { before, delta, uses })
   }
 
@@ -5137,7 +5412,7 @@ export class Bundler {
       }
     }
     // Minification DIFFÉRÉE des unités PÉRIMÉES recompilées ci-dessus — même flush
-    // séquentiel trié par stem que la phase A (cf. flushPendingMinifyTasks()), AVANT de
+    // trié par stem que la phase A (cf. flushPendingMinifyTasks()), AVANT de
     // relire `this.pendingUnits` : sans ce flush, `fresh` resterait encore l'ANCIENNE
     // entrée 'cached' (kind jamais mis à jour tant que la tâche différée n'a pas tourné).
     if (staleStems.length > 0) {
@@ -6054,7 +6329,7 @@ export class Bundler {
   // comprise), un modèle en fichier et un texte sans repère passent tels quels : les repères n'y sont que des commentaires.
   // --------------------------------------------------------------------------
   private mjsSource(filePath: string): string {
-    const content = readFileSync(filePath, 'utf-8')
+    const content = this.sourceText(filePath)
     const file    = resolve(filePath)
     if (!file.startsWith(this.coreModulesDir + sep)) return content
     const stem   = basename(file, '.mjs')
@@ -7042,9 +7317,23 @@ export class Bundler {
   // fichier écrit à partir du début de CE tour est toujours relu. Illisible : `fallback`, jamais
   // mémoïsé. Seules les entrées servies ce tour-ci passent au suivant (cf. compile()) : un fichier
   // renommé ou supprimé ne reste pas en mémoire toute la session.
+  // Sous `mjs build --cache`, les relevés de la construction qui a écrit le cache servent au tour qui le lit, pour une source dont la date précède cette écriture (cf. loadDiskCache) ; le texte d'une source n'est lu qu'une fois par construction (cf. sourceText).
   // --------------------------------------------------------------------------
-  private sourceScans     = new Map<string, { mtimeNs: bigint; size: bigint; value: unknown }>()
-  private sourceScansPrev = new Map<string, { mtimeNs: bigint; size: bigint; value: unknown }>()
+  private sourceScans     = new Map<string, { mtimeNs: bigint; size: bigint; value: unknown; before?: bigint }>()
+  private sourceScansPrev = new Map<string, { mtimeNs: bigint; size: bigint; value: unknown; before?: bigint }>()
+  // celles que garde le cache sur disque, lues avec lui : `before`, la date de son écriture, que la date de la source doit précéder
+  private diskScans       = new Map<string, { mtimeNs: bigint; size: bigint; value: unknown; before?: bigint }>()
+
+  // sourceText(file, st) : le texte d'une source, lu une fois par construction (cf. BuildRun), que les lectures rapides et la compilation se partagent ; une
+  // lecture rapide (`st` : date et taille relevées juste avant) ne reprend qu'un texte lu sous la même date et la même taille. Hors d'une construction : lu à chaque appel
+  private sourceText(file: string, st?: { mtimeNs: bigint, size: bigint }): string {
+    const texts = this.buildRunStorage.getStore()?.texts
+    const kept  = texts?.get(file)
+    if (kept !== undefined && (st === undefined || (kept.mtimeNs === st.mtimeNs && kept.size === st.size))) return kept.text
+    const text = readFileSync(file, 'utf-8')
+    texts?.set(file, { text, mtimeNs: st?.mtimeNs, size: st?.size })
+    return text
+  }
 
   private scanSource<T>(kind: string, file: string, fallback: T, scan: (src: string) => T): T {
     let st
@@ -7055,14 +7344,14 @@ export class Bundler {
       return fallback
     }
     const key  = kind + '\0' + file
-    const memo = this.sourceScans.get(key) ?? this.sourceScansPrev.get(key)
-    if (memo && memo.mtimeNs === st.mtimeNs && memo.size === st.size && Number(st.mtimeNs / 1_000_000n) < this.compileStartMs) {
+    const memo = this.sourceScans.get(key) ?? this.sourceScansPrev.get(key) ?? this.diskScans.get(key)
+    if (memo && memo.mtimeNs === st.mtimeNs && memo.size === st.size && Number(st.mtimeNs / 1_000_000n) < this.compileStartMs && (memo.before === undefined || st.mtimeNs < memo.before)) {
       this.sourceScans.set(key, memo)
       return memo.value as T
     }
     let src = ''
     try {
-      src = readFileSync(file, 'utf-8')
+      src = this.sourceText(file, st)
     }
     catch {
       return fallback
@@ -7367,6 +7656,9 @@ export class Bundler {
     if (!used.has(ATTACH_KEEP) && !full) slim = withoutBlock(slim, 'attach-keep')
     // les pages d'une table de routes chargées au repos et demandées par le routeur (`<routes-idle>`, mjs_router.ts, mjs_autoloader.ts)
     if (!used.has(ROUTES_IDLE)) slim = withoutBlock(slim, 'routes-idle')
+    // les sections de traduction des pages préchargées au repos (`<page-sections>`, mjs_router.ts et mjs_i18n.ts) : seulement quand une page
+    // part au repos et qu'un module déclare une section (`@i18n`) ; sinon le cœur est celui d'avant, à l'octet (cf. pageSections, manifest.ts)
+    if (!used.has(ROUTES_IDLE) || !this.pendingChecks.some((c) => (c.checks.idlePages ?? []).length > 0) || !this.pendingChecks.some((c) => (c.checks.sections ?? []).length > 0)) slim = withoutBlock(slim, 'page-sections')
     // l'attente commune des files du repos (`<idle>`, mjs_autoloader.ts, et le compte des demandes en vol, mjs_ajax.ts) : avec les pages d'une table de routes au repos, ou avec un composant écrit seulement sous un `{if}` fermé sous blocks.preload "idle" (`µIdle` du manifeste)
     if (!used.has(ROUTES_IDLE) && !(this.blocksPreload === 'idle' && this.pendingComponentDeps.some(e => e.deps.some(d => d.startsWith('?'))))) slim = withoutBlock(slim, 'idle')
     // les props livrées aux composants d'une branche, d'un bloc `{key}` ou de la racine avant leur entrée dans la page (`<child-props>`,
@@ -7841,7 +8133,7 @@ export class Bundler {
       if (!cached) {
         let text = ''
         try {
-          text = readFileSync(file, 'utf-8')
+          text = this.sourceText(file)
         }
         catch {
           // un module disparu depuis sa compilation : rien à lire, la construction le dit ailleurs
@@ -7880,6 +8172,7 @@ export class Bundler {
       dictionary:  this.i18nDefault,
       lint:        this.lint,
       incompleteRoutes,
+      preloadExcept: this.routesPreloadExcept,
     })
     warnings.push(...lines)
   }
@@ -8087,7 +8380,11 @@ export class Bundler {
   // catalogue. `undefined` en usage normal (composant projet) → comportement
   // inchangé (basename du fichier).
   async compileMjs(filePath: string, moduleNameOverride?: string): Promise<string> {
-    return this.compileWithDedup(filePath, () => withState(() => this._compileMjsInner(filePath, moduleNameOverride)) as Promise<string>)
+    // déjà compilé dans cette construction (demandé après la fin de sa compilation : cité par un parent qui démarre tard, repris par la
+    // boucle des composants) : la même sortie, sans le recompiler ; gardée avant que la dédup ne l'oublie, jamais après un échec
+    const done = this.buildRunStorage.getStore()?.doneComponents
+    const key  = `${filePath}\0${moduleNameOverride ?? ''}`
+    return done?.get(key) ?? this.compileWithDedup(filePath, () => (withState(() => this._compileMjsInner(filePath, moduleNameOverride)) as Promise<string>).then(path => { done?.set(key, path); return path }))
   }
 
   // Dédup des compiles concurrents +
@@ -8530,6 +8827,7 @@ export class Bundler {
       derivedPrecise: this.derivedPrecise,
       reffetsAll: this.reffetsAll,
       routesPreload: this.routesPreload,
+      routesPreloadExcept: this.routesPreloadExcept,
       proxy: !this.withoutProxy,
       // les tailles du texte d'un module du cœur restent écrites : la conversion ne vaut que pour les sources de l'appli
       responsiveFontSize: coreModule ? undefined : this.fontSizeSettings,
@@ -8763,20 +9061,24 @@ export class Bundler {
     const reservedNames = this.shouldMinify() ? collectInstanceNames(withFx) : []
     // Minification DIFFÉRÉE (cf. bandeau de `pendingMinifyTasks`) : `minifyJs` ne tourne
     // plus ICI, en parallèle avec les autres unités de la phase A — seul
-    // `flushPendingMinifyTasks()` l'appelle, séquentiellement, triée par stem.
+    // `flushPendingMinifyTasks()` l'appelle, dans l'ordre trié par stem.
     this.pendingMinifyTasks.push({
       stem: moduleName,
+      file: filePath,
       names: reservedNames,
       uses: this.mangleTrailOn() ? mangledProps(withFx) : undefined,
-      run: async () => {
-        const minified = await minifyJs(this.isProd() ? stripMsgFallbacks(withFx) : withFx, {
+      props: this.shouldMinify() ? propertyNames(withFx) : undefined,
+      minify: async names => {
+        return minifyJs(this.isProd() ? stripMsgFallbacks(withFx) : withFx, {
           force: this.shouldMinify(),
           filename: basename(filePath),
           sourceMap: this.shouldEmitSourceMap(),
-          mangleCache: this.mangleCache,
+          mangleCache: names ?? this.mangleCache,
           logLevel: this.prodLogLevel(),
           dev: !this.isProd(),
         })
+      },
+      finish: minified => {
         // carte de source ÉCRITE. Deux cas, une seule règle : ce qui est écrit
         // doit pointer le `.mjs`, jamais un état intermédiaire.
         //   • sans minification (le cas du développement) : la carte du transpileur EST
@@ -8887,15 +9189,22 @@ export class Bundler {
   // CE tour a été écrit avant que `compile()` ne soit invoqué) — la mémoïsation y reste donc
   // pleinement active : un partial partagé par 30 composants est relu une seule fois par tour,
   // pas 30, même s'il vient d'être modifié à l'instant.
+  // Sous `mjs build --cache`, l'empreinte que gardait la construction qui a écrit le cache sert aussi au tour qui le lit (cf. loadDiskCache), aux mêmes (mtimeNs, taille), pour un fichier dont la date précède l'écriture du cache.
+  // Limite, écrite dans la doc du cache (même règle que webpack et esbuild) : un fichier réécrit à même taille et même date ANTÉRIEURE à cette écriture (rsync --times, archive restaurée) n'y est pas relu ; `--cache=verify` le voit.
   // --------------------------------------------------------------------------
   private compileStartMs = Date.now()
-  private depDigestCache = new Map<string, { mtimeNs: bigint; size: bigint; digest: Buffer }>()
+  private depDigestCache = new Map<string, { mtimeNs: bigint; size: bigint; digest: Buffer; before?: bigint }>()
+  // celles que garde le cache sur disque, lues avec lui : `before`, la date de son écriture, que la date du fichier doit précéder
+  private diskDigests    = new Map<string, { mtimeNs: bigint; size: bigint; digest: Buffer; before?: bigint }>()
 
   private depDigest(dep: string): Buffer {
     const st       = statSync(dep, { bigint: true })
     const mtimeMs  = Number(st.mtimeNs / 1_000_000n)
-    const cached   = this.depDigestCache.get(dep)
-    if(cached && cached.mtimeNs === st.mtimeNs && cached.size === st.size && mtimeMs < this.compileStartMs) return cached.digest
+    const cached   = this.depDigestCache.get(dep) ?? this.diskDigests.get(dep)
+    if(cached && cached.mtimeNs === st.mtimeNs && cached.size === st.size && mtimeMs < this.compileStartMs && (cached.before === undefined || st.mtimeNs < cached.before)) {
+      this.depDigestCache.set(dep, cached)
+      return cached.digest
+    }
     const digest = createHash('sha256').update(readFileSync(dep)).digest()
     this.depDigestCache.set(dep, { mtimeNs: st.mtimeNs, size: st.size, digest })
     return digest
@@ -9325,15 +9634,13 @@ export class Bundler {
   }
 
   // --------------------------------------------------------------------------
-  // compileScriptModuleCold() : chemin FROID de compilation d'un module .civet/
-  // .coffee autonome — extrait de _compileScriptModuleInner pour être réutilisé par la phase
-  // C de compile() quand un cache-hit CANDIDAT se révèle PÉRIMÉ. Contrairement à
-  // compileMjsCold() (composants .mjs), aucune métadonnée n'est poussée dans `this.pending*`
-  // pour un module autonome (pas de tagRefs/componentDeps/varData/layoutCss) : rien à
-  // distinguer entre 1er passage et recompilation périmée, pas de paramètre `silent`.
+  // scriptModuleWork() : la partie PURE de la compilation d'un module .civet/.coffee autonome ou d'une classe (pré-passe, Civet,
+  // analyses), du texte lu jusqu'aux animations relevées. De l'état du Bundler, elle ne lit que le message (cf. compileScriptModuleCold,
+  // qui le remplit) et n'y écrit rien ; ses deux effets, une ligne d'avertissement et la sortie pour Node d'une classe, passent par
+  // `effects` au moment où ils se produisent. Dans le fil principal sous le seuil, dans un ouvrier au-dessus (cf. scriptModuleFromMsg)
   // --------------------------------------------------------------------------
-  private async compileScriptModuleCold(filePath: string, ext: ModuleExt, baseName: string, importedModules: string[], src: string): Promise<string> {
-    this.diskCounts.cold++
+  private async scriptModuleWork(msg: ScriptModuleMsg, effects: ScriptModuleEffects): Promise<ScriptModuleWork> {
+    const { filePath, ext, src } = msg
     // Apply MJS sugar (µ. routing, runes µ$X, µ.inspect) AVANT compile langage.
     // Permet aux modules user d'utiliser µ$X = ... etc.
     const { applyMjsSugarToScript, writesInFunctions, singletonsDeclares, lintNoRawImport, lintEffectOldName, lintSplitRune, sigilAliasCode, parseModuleAst, sourceLineOf } = await import('../transpiler/index.js')
@@ -9371,7 +9678,7 @@ export class Bundler {
     }
     // rune séparée de son symbole (`µ` puis `.toast(…)` à la ligne suivante) : même refus qu'un composant, situé
     // sur la ligne du fichier
-    if (!library) lintSplitRune(src, basename(filePath), { sigil: this.sigil, lang: langName })
+    if (!library) lintSplitRune(src, basename(filePath), { sigil: msg.sigil, lang: langName })
     const dir = extractDirectives(src, langName)
     // une bibliothèque : ses directives, ses lectures de µ et ses noms de rune, cherchés sur sa lecture par son seul langage avant la
     // pré-passe de MJS qui les lirait à sa façon, l'arrêtent ici, tous nommés d'un coup (cf. refuseLibraryMotifs)
@@ -9383,11 +9690,11 @@ export class Bundler {
       throw new Error(t('bundler.index.singleton-import-module-dollar', { file: basename(filePath), names: [...dir.externalReactives].join(', ') }))
     }
     // classes globales citées (`µNom`, `µ.Nom`) : un import statique de chacune, posé avec ceux des `@import`
-    for (const name of library ? [] : classesCitedBy(src, this.classes)) dir.pendingAutoImports.push(classImport(this.classes[name]))
+    for (const name of library ? [] : classesCitedBy(src, msg.classes)) dir.pendingAutoImports.push(classImport(msg.classes[name]))
     // alias ASCII du symbole (`sigil: 'mjs'`) : `mjs.x`/`mjs$x` → `µ.x`/`µ$x`, comme pour le script d'un composant
     // (transpiler/index.ts, étape 4b) — sans lui, un module importé émettait `mjs.log(…)` tel quel, `mjs` inconnu à
     // l'exécution. Dans le code seul, comme le composant : une chaîne ou un commentaire (`'voir mjs.dev'`) gardent leur texte
-    const aliased   = this.sigil ? sigilAliasCode(dir.cleaned, this.sigil, langName) : dir.cleaned
+    const aliased   = msg.sigil ? sigilAliasCode(dir.cleaned, msg.sigil, langName) : dir.cleaned
     const moduleSrc = dir.pendingAutoImports.length > 0
       ? dir.pendingAutoImports.join('\n') + '\n' + aliased
       : aliased
@@ -9397,9 +9704,9 @@ export class Bundler {
     const pass        = passDeclarations()
     // la forme appelable de µajax et son `type:` : la même réécriture que dans un composant, avant la lecture par le langage (ses
     // lignes ne bougent pas)
-    const ajax         = compileAjaxTypes(moduleSrc, this.typeDefs, !this.isProd() || (this.typesReport === undefined ? false : 'names'), firstLine, undefined, basename(filePath), true)
+    const ajax         = compileAjaxTypes(moduleSrc, msg.typeDefs, msg.typesText, firstLine, undefined, basename(filePath), true)
     // classe globale : ses membres sont connus de tout son corps — `count = 0` dans une méthode écrit le membre, sans déclarer de variable
-    const members      = isClassFile(filePath) ? this.classLayouts.get(resolve(filePath))?.members ?? [] : undefined
+    const members      = msg.members
     // les réécritures de la forme appelable (cf. ajaxPlacesAsText)
     const rewritten    = [] as AjaxRewrite[]
     const preProcessed = tokenize(applyMjsSugarToScript(compileAjaxCall(ajax.code, rewritten, firstLine, langName !== 'js', langName === 'coffee'), langName, members, '<script module>', firstLine, undefined, pass, false, 'scanner'), { moduleMode: true, moduleFile: true, singletons: singletonsDeclares(moduleSrc), fileName: basename(filePath), firstLine: firstLine, lang: langName })
@@ -9427,21 +9734,21 @@ export class Bundler {
       const line = preProcessed.split('\n').length === src.split('\n').length + dir.pendingAutoImports.length ? sourceLineOf(compiled.code, compiled.map, offset) : null
       return line !== null && line > dir.pendingAutoImports.length ? line - dir.pendingAutoImports.length : null
     }
-    const code = members ? classScope(compiled.code, classNameOf(filePath), members, relative(this.sourceDir, filePath), classLine) : compiled.code
+    const code = members ? classScope(compiled.code, classNameOf(filePath), members, relative(msg.sourceDir, filePath), classLine) : compiled.code
     // l'arbre de ajaxOptionsOnTree dit aussi un `µajax` réécrit dans un texte (regex étendue sur plusieurs lignes, chaîne écrite
     // dans une interpolation) : averti à sa place dans le fichier, le code produit ne change pas
     const asText     = !library && rewritten.length > 0 ? [] as number[] : undefined
     let js           = library ? this.libraryImports(await this.checkLibraryDialect(compiled.code, readByMjs, src, filePath, langName as 'civet' | 'coffee'), filePath, offset => sourceLineOf(compiled.code, compiled.map, offset), src) : ajaxOptionsOnTree(code, asText)
-    const ajaxInText = asText && asText.length > 0 ? ajaxPlacesAsText(code, asText, rewritten, basename(filePath), () => src.replace(/\r\n?/g, '\n').split('\n'), o => code === compiled.code ? classLine(o) : null).map(position => typedLine('syntax', t('types.ajax-written-in-a-text', { position }), this.lint)).filter((w): w is string => w !== null) : []
+    const ajaxInText = asText && asText.length > 0 ? ajaxPlacesAsText(code, asText, rewritten, basename(filePath), () => src.replace(/\r\n?/g, '\n').split('\n'), o => code === compiled.code ? classLine(o) : null).map(position => typedLine('syntax', t('types.ajax-written-in-a-text', { position }), msg.lint)).filter((w): w is string => w !== null) : []
     if (!library) checkAjaxVerbNames(js, ajax.toBind)
     // code qui suit un `return`, un `throw`, un `break` ou un `continue` dans le même bloc (cf.
     // transpiler/unreachable.ts) : cité à sa ligne du fichier, quand le sucre a gardé les lignes —
     // imports ajoutés devant exclus
     const keepsLines = preProcessed.split('\n').length === src.split('\n').length + dir.pendingAutoImports.length
-    warnUnreachableCode(this.lint?.unreachable === false || library ? null : parseModuleAst(compiled.code), offset => {
+    warnUnreachableCode(msg.lint?.unreachable === false || library ? null : parseModuleAst(compiled.code), offset => {
       const line = keepsLines ? sourceLineOf(compiled.code, compiled.map, offset) : null
       return line !== null && line > dir.pendingAutoImports.length ? line - dir.pendingAutoImports.length : null
-    }, basename(filePath), this.lint, this.colorsEnabled)
+    }, basename(filePath), msg.lint, false, effects.print)
     // Civet préserve les assignations top-level bares (`foo = 1`) telles
     // quelles. En ESM strict mode c'est illégal. CoffeeScript en mode `bare`
     // injecte des `var` automatiquement ; on reproduit ce comportement pour
@@ -9472,13 +9779,8 @@ export class Bundler {
     if (!library) js = applyPathTrackingMapped(js, { storeOnly: true }).code
     // classe globale : sa sortie pour Node, sans le cœur (cf. nodeClassSource)
     // l'empreinte de son contenu : le cache sur disque la garde et le reprend (cf. CacheEntry.nodeClass)
-    const nodeClass = isClassFile(filePath) ? nodeClassSource(js, this.classes) : null
-    if (nodeClass !== null) {
-      mkdirSync(join(this.outputDir, 'node'), { recursive: true })
-      writeFileSync(this.nodeClassPath(filePath), nodeClass)
-      outputs.DeliveredFiles.note(this.outputDir, this.nodeClassPath(filePath))
-      this.noteNodeClass(filePath)
-    }
+    const nodeClass = isClassFile(filePath) ? nodeClassSource(js, msg.classes) : null
+    if (nodeClass !== null) effects.nodeClass(nodeClass)
     // module (fichier .civet ou .coffee, fichier d'un magasin compris ; le `<script module>` d'un composant de même, transpiler/index.ts) : ses reffets de premier niveau lui appartiennent — ils naissent
     // pendant que le fichier s'exécute, entre ces deux appels (mjs_effect.ts), vivent avec la page, et les clés `$$x` qu'ils lisent sont relevées
     // comme dans un composant. Dans une fonction appelée plus tard, un `µeffect` n'a pas de propriétaire : le runtime le refuse, avec un message
@@ -9490,7 +9792,7 @@ export class Bundler {
     if (!library) lintEffectOldName(src, 1, langName)
     if (/µ\.effect\b/.test(js)) {
       const { annotateEffectDeps } = await import('../generator/effect-deps.js')
-      js = `µ._mjs_magOpen(${JSON.stringify(relative(this.sourceDir, filePath))});\n${annotateEffectDeps(js, undefined, undefined, false, this.reffetsAll)}\nµ._mjs_magClose();\n`
+      js = `µ._mjs_magOpen(${JSON.stringify(relative(msg.sourceDir, filePath))});\n${annotateEffectDeps(js, undefined, undefined, false, msg.reffetsAll)}\nµ._mjs_magClose();\n`
     }
     // Scanne aussi ce module autonome pour `µ.anim.X` (même détection que les
     // composants .mjs, cf. extractAnimationsFromAst plus bas et son appel
@@ -9506,6 +9808,28 @@ export class Bundler {
     // extractAnimationsFromAstCombined) — deux parses séparés du même texte n'auraient rien
     // trouvé de plus.
     const { used: fileAnims, defined: fileDefinedAnims } = this.extractAnimationsFromAstCombined(js)
+    return { js, ajaxInText, ajaxUsed: ajax.used, nodeClass, fileAnims, fileDefinedAnims }
+  }
+
+  // --------------------------------------------------------------------------
+  // compileScriptModuleCold() : chemin FROID de compilation d'un module .civet/
+  // .coffee autonome — extrait de _compileScriptModuleInner pour être réutilisé par la phase
+  // C de compile() quand un cache-hit CANDIDAT se révèle PÉRIMÉ. Contrairement à
+  // compileMjsCold() (composants .mjs), aucune métadonnée n'est poussée dans `this.pending*`
+  // pour un module autonome (pas de tagRefs/componentDeps/varData/layoutCss) : rien à
+  // distinguer entre 1er passage et recompilation périmée, pas de paramètre `silent`.
+  // --------------------------------------------------------------------------
+  private async compileScriptModuleCold(filePath: string, ext: ModuleExt, baseName: string, importedModules: string[], src: string): Promise<string> {
+    this.diskCounts.cold++
+    // ce que sa partie pure lit de l'état du Bundler part dans le message (cf. scriptModuleWork), son résultat et ses effets reviennent
+    // ici. Sous le seuil (`inlineTranspile`), elle tourne ici même, ses effets au moment où ils se produisent ; au-dessus, dans le premier ouvrier
+    // du pool (cf. MODULE_WORKERS) : Civet et les analyses du module quittent le fil principal (cf. scriptModuleApply)
+    // sous `mjs build` et `mjs check` (`inlineScriptModules`), ici même aussi : par le premier ouvrier, le pic de mémoire d'une grosse
+    // construction montait de 7 à 12 % (grosse application, à froid et sous `--cache=verify` : +0,3 à +0,6 Go) ; `mjs dev` garde le premier ouvrier
+    const msg: ScriptModuleMsg = { type: 'script-module', id: 0, moduleName: basename(filePath), filePath, ext, src, sourceDir: this.sourceDir, sigil: this.sigil, classes: this.classes, typeDefs: this.typeDefs, typesText: !this.isProd() || (this.typesReport === undefined ? false : 'names'), members: isClassFile(filePath) ? this.classLayouts.get(resolve(filePath))?.members ?? [] : undefined, lint: this.lint, reffetsAll: this.reffetsAll, lang: getMessagesLang() }
+    const { js, ajaxInText, ajaxUsed, nodeClass, fileAnims, fileDefinedAnims } = this.inlineTranspile || this.inlineScriptModules
+      ? await this.scriptModuleWork(msg, { print: line => printDiagnostic(line, this.colorsEnabled), nodeClass: text => this.writeNodeClass(filePath, text) })
+      : this.scriptModuleApply(filePath, await (await this.ensureWorkerPool()).submit<ScriptModuleDone>(msg, MODULE_WORKERS))
     for (const a of fileAnims) this.usedAnimations.add(a)
     for (const a of fileDefinedAnims) this.definedAnimations.add(a)
     // ORDRE CRITIQUE (bug trouvé en écrivant les tests de la levée limite 1) :
@@ -9560,7 +9884,7 @@ export class Bundler {
     this.pendingModuleWarnings.set(filePath, neighborWarnings.map(w => t('bundler.index.error-file-detail', { file: filePath, detail: w })))
     // un module qui cite une règle nommée (`type:` d'un appel µajax) dépend des fichiers *.types.mjs, comme un composant : une règle
     // changée le recompile (`mjs dev`, rechargement à chaud)
-    const typesDeps = ajax.used ? [...this.typesFiles] : []
+    const typesDeps = ajaxUsed ? [...this.typesFiles] : []
     // … et le watcher le sait : le module devient un parent de ce qu'il importe et des *.types.mjs (reverse-map, comme un
     // composant), pour qu'un changement recompile aussi, de proche en proche, les composants qui l'importent
     // une classe globale tient ses propres inscriptions (fichiers qui la citent) : elle n'est pas réinscrite ici
@@ -9571,20 +9895,24 @@ export class Bundler {
     // compileMjsCold, même relevé sur le code NON MINIFIÉ)
     const reservedNames = this.shouldMinify() ? collectInstanceNames(withImport) : []
     // Minification DIFFÉRÉE (cf. bandeau de `pendingMinifyTasks` sur compileMjsCold, même
-    // raisonnement — mangleCache PARTAGÉ, doit rester séquentiel et trié par stem).
+    // raisonnement — mangleCache PARTAGÉ, noms créés dans l'ordre trié par stem).
     this.pendingMinifyTasks.push({
       stem: baseName,
+      file: filePath,
       names: reservedNames,
       uses: this.mangleTrailOn() ? mangledProps(withImport) : undefined,
-      run: async () => {
-        const minified = await minifyJs(this.isProd() ? stripMsgFallbacks(withImport) : withImport, {
+      props: this.shouldMinify() ? propertyNames(withImport) : undefined,
+      minify: async names => {
+        return minifyJs(this.isProd() ? stripMsgFallbacks(withImport) : withImport, {
           force: this.shouldMinify(),
           filename: basename(filePath),
           sourceMap: this.shouldEmitSourceMap(),
-          mangleCache: this.mangleCache,
+          mangleCache: names ?? this.mangleCache,
           logLevel: this.prodLogLevel(),
           dev: !this.isProd(),
         })
+      },
+      finish: minified => {
         // PLUS de writeHashed()/this.cache.set() ICI (cf. compileMjsCold, même
         // raisonnement) : l'unité part en attente d'émission topologique.
         this.pendingUnits.set(baseName, {
@@ -9612,6 +9940,75 @@ export class Bundler {
       },
     })
     return this.placeholderPath(baseName, '.js')
+  }
+
+  // un module compilé hors de son Bundler (dans un ouvrier, ou par le repli de la réserve) : sur un hôte sans état, qui ne porte que le
+  // dossier des sources, seul lu par les vérifications des bibliothèques ; ses effets gardés dans l'ordre, rendus avec son résultat ou
+  // son refus (cf. scriptModuleApply) ; privé : seul transpileFromMsg (transpile-msg.ts) l'appelle, par Bundler['scriptModuleFromMsg']
+  private static async scriptModuleFromMsg(msg: ScriptModuleMsg): Promise<ScriptModuleDone> {
+    const host = Object.create(Bundler.prototype) as Bundler
+    host.sourceDir = msg.sourceDir
+    const done: ScriptModuleDone = { printed: [], nodeClass: null }
+    try {
+      done.work = await withState(() => host.scriptModuleWork(msg, { print: line => { done.printed.push(line) }, nodeClass: text => { done.nodeClass = text } }))
+    }
+    catch (e) {
+      done.error = e instanceof Error ? { message: e.message, stack: e.stack } : { value: e }
+    }
+    return done
+  }
+
+  // la partie pure faite dans un ouvrier (cf. scriptModuleFromMsg) : ses lignes, puis la sortie pour Node d'une classe, puis son refus,
+  // dans l'ordre où le fil principal les produit ; pendant l'étape des modules de compile(), les lignes attendent les modules d'avant
+  // (cf. inFileOrder), avant elle le début de cette étape (cf. printHeldLines) — jamais l'ordre où les ouvriers finissent
+  private scriptModuleApply(filePath: string, done: ScriptModuleDone): ScriptModuleWork {
+    const run  = this.buildRunStorage.getStore()
+    const key  = resolve(filePath)
+    const held = run?.moduleLines?.get(key) ?? (run ? run.heldLines.get(key) ?? run.heldLines.set(key, []).get(key) : undefined)
+    for (const line of done.printed) {
+      if (held) held.push(line)
+      else printDiagnostic(line, this.colorsEnabled)
+    }
+    if (done.nodeClass !== null) this.writeNodeClass(filePath, done.nodeClass)
+    if (done.error) {
+      if ('value' in done.error) throw done.error.value
+      throw Object.assign(new Error(done.error.message), done.error.stack === undefined ? {} : { stack: done.error.stack })
+    }
+    return done.work!
+  }
+
+  // module côté serveur d'une classe : écrit sous `node/`, noté au registre des sorties (cf. noteNodeClass)
+  private writeNodeClass(file: string, nodeClass: string): void {
+    mkdirSync(join(this.outputDir, 'node'), { recursive: true })
+    writeFileSync(this.nodeClassPath(file), nodeClass)
+    outputs.DeliveredFiles.note(this.outputDir, this.nodeClassPath(file))
+    this.noteNodeClass(file)
+  }
+
+  // lignes des modules compilés par les ouvriers hors de l'étape des modules, à la demande d'un composant (cf. scriptModuleApply) :
+  // écrites par ordre des chemins, le même d'une construction à l'autre, puis oubliées ; au début de l'étape des modules, et à la fin
+  // de compile() pour celles d'une construction arrêtée avant ou d'un module compilé après
+  private printHeldLines(run: BuildRun | undefined): void {
+    if (!run) return
+    for (const file of [...run.heldLines.keys()].sort()) for (const line of run.heldLines.get(file)!) printDiagnostic(line, this.colorsEnabled)
+    run.heldLines.clear()
+  }
+
+  // étape des modules de compile(), par les ouvriers : les lignes d'un module, gardées (cf. scriptModuleApply), s'écrivent quand les
+  // modules d'avant dans la liste ont fini, dans l'ordre des fichiers, quel que soit l'ordre où les ouvriers finissent ; rend ce
+  // qu'appelle chaque module fini. Sans ouvriers, hors d'une construction ou sans module : rien, chaque ligne s'écrit à son moment
+  private inFileOrder(files: string[]): ((file: string) => void) | null {
+    const run = this.inlineTranspile || files.length === 0 ? undefined : this.buildRunStorage.getStore()
+    if (!run) return null
+    const held  = new Map(files.map(f => [resolve(f), [] as string[]]))
+    const ended = new Set<string>()
+    let next    = 0
+    run.moduleLines = held
+    return file => {
+      ended.add(resolve(file))
+      for (; next < files.length && ended.has(resolve(files[next])); next++) for (const line of held.get(resolve(files[next]))!) printDiagnostic(line, this.colorsEnabled)
+      if (next === files.length) run.moduleLines = undefined
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -11782,14 +12179,16 @@ export class Bundler {
     this.pendingMinifyTasks.push({
       stem: 'mjs_external',
       names: this.shouldMinify() ? collectInstanceNames(concatenated) : [],
-      run: async () => {
-        const minified = await minifyJs(concatenated, {
+      minify: async names => {
+        return minifyJs(concatenated, {
           force: this.shouldMinify(),
           filename: 'mjs_external.js',
-          mangleCache: this.mangleCache,
+          mangleCache: names ?? this.mangleCache,
           logLevel: this.prodLogLevel(),
           dev: !this.isProd(),
         })
+      },
+      finish: minified => {
         this.pendingUnits.set('mjs_external', { kind: 'cold', file: this.manifestExternal, stem: 'mjs_external', ext: '.js', code: minified.code, deps, features })
       },
     })
@@ -12622,6 +13021,7 @@ export class Bundler {
       derivedPrecise: this.derivedPrecise,
       reffetsAll: this.reffetsAll,
       routesPreload: this.routesPreload,
+      routesPreloadExcept: this.routesPreloadExcept,
       proxy: !this.withoutProxy,
     })
     // même erreur que la construction : un partiel introuvable ou une macro fautive n'est jamais un succès
@@ -12655,8 +13055,52 @@ export class Bundler {
   // (b) `node_modules` exclu explicitement de la descente.
   // --------------------------------------------------------------------------
   private findFiles(dir: string, exts: string[]): string[] {
-    if (!existsSync(dir)) return []
+    // un parcours par dossier et par construction (cf. BuildRun) : chaque liste d'extensions se tire du même relevé, un fichier créé
+    // pendant la construction est vu à la suivante ; hors d'une construction, un parcours à chaque appel
+    const run = this.buildRunStorage.getStore()
+    let walk  = run?.walks.get(dir)
+    if (walk === undefined) {
+      walk = this.walkFiles(dir)
+      run?.walks.set(dir, walk)
+    }
     const out: string[] = []
+    for (const p of walk.files) {
+      if (!exts.includes(extname(p))) continue
+      // un FICHIER lien suit la même règle qu'un dossier ou un asset : sa cible réelle reste sous la racine du scan, sinon
+      // build en échec — jamais un fichier hors du projet compilé et publié. Un partiel (`_nom.mjs`, pas un module `_x.js.mjs`,
+      // `.civet.mjs` ou `.coffee.mjs`, compilé et publié) n'est lu que par <@include>, qui le confine lui-même et nomme
+      // l'inclusion fautive : une seule erreur, la sienne
+      if (basename(p).startsWith('_') && extname(p) === '.mjs' && !isModuleFile(p)) { out.push(p); continue }
+      let realP = walk.real.get(p)
+      if (realP === undefined) {
+        try {
+          realP = realpathSync(p)
+        } catch {
+          realP = null  // cible disparue entre statSync et ici — ignore CETTE entrée
+        }
+        walk.real.set(p, realP)
+      }
+      if (realP === null) continue
+      if (realP !== walk.root && !realP.startsWith(walk.root + sep)) throw new Error(t('bundler.index.symlink-outside-root', { link: p, target: realP }))
+      out.push(p)
+    }
+    // un dossier lien sorti de la racine a arrêté le parcours : sa faute vient après celles des fichiers vus avant lui
+    if (walk.escape !== null) throw new Error(t('bundler.index.symlink-outside-root', walk.escape))
+    // `readdirSync` ne garantit
+    // AUCUN ordre (varie entre machines/FS). Sans tri : ordre de compilation
+    // et « dernier compilé gagne » des collisions non déterministes, et surtout
+    // le PREMIER build (sans `.mangle-cache.json`) découvre les props `_mjs_*`
+    // dans un ordre variable → hashes différents pour un source identique. Tri
+    // final → build reproductible (cohérent avec les tris déjà posés sur les
+    // styles/anims/require_dir).
+    return out.sort()
+  }
+
+  // walkFiles(dir) : le parcours de findFiles — chaque fichier, toute extension, dans l'ordre du parcours ; un dossier dont la cible
+  // réelle sort de la racine l'arrête (findFiles en fait l'erreur)
+  private walkFiles(dir: string): DirWalk {
+    const walk: DirWalk = { root: '', files: [], real: new Map(), escape: null }
+    if (!existsSync(dir)) return walk
     const stack = [dir]
     const visitedRealDirs = new Set<string>()
     // Confinement RÉEL, pas seulement lexical : un symlink de dossier
@@ -12668,8 +13112,9 @@ export class Bundler {
     try {
       realRoot = realpathSync(dir)
     } catch {
-      return []  // racine elle-même disparue/cassée — rien à scanner
+      return walk  // racine elle-même disparue/cassée — rien à scanner
     }
+    walk.root = realRoot
     while (stack.length > 0) {
       const cur = stack.pop()!
       let realCur: string
@@ -12679,7 +13124,8 @@ export class Bundler {
         continue  // dossier disparu / symlink cassé — ignore cette branche
       }
       if (realCur !== realRoot && !realCur.startsWith(realRoot + sep)) {
-        throw new Error(t('bundler.index.symlink-outside-root', { link: cur, target: realCur }))
+        walk.escape = { link: cur, target: realCur }
+        return walk
       }
       if (visitedRealDirs.has(realCur)) continue  // cycle détecté — déjà descendu ici
       visitedRealDirs.add(realCur)
@@ -12693,30 +13139,9 @@ export class Bundler {
           continue  // symlink cassé — ignore CETTE entrée, pas tout le build
         }
         if (st.isDirectory()) stack.push(p)
-        else if (exts.includes(extname(p))) {
-          // un FICHIER lien suit la même règle qu'un dossier ou un asset : sa cible réelle reste sous la racine du scan, sinon
-          // build en échec — jamais un fichier hors du projet compilé et publié. Un partiel (`_nom.mjs`, pas un module `_x.js.mjs`,
-          // `.civet.mjs` ou `.coffee.mjs`, compilé et publié) n'est lu que par <@include>, qui le confine lui-même et nomme
-          // l'inclusion fautive : une seule erreur, la sienne
-          if (entry.startsWith('_') && extname(p) === '.mjs' && !isModuleFile(p)) { out.push(p); continue }
-          let realP: string
-          try {
-            realP = realpathSync(p)
-          } catch {
-            continue  // cible disparue entre statSync et ici — ignore CETTE entrée
-          }
-          if (realP !== realRoot && !realP.startsWith(realRoot + sep)) throw new Error(t('bundler.index.symlink-outside-root', { link: p, target: realP }))
-          out.push(p)
-        }
+        else walk.files.push(p)
       }
     }
-    // `readdirSync` ne garantit
-    // AUCUN ordre (varie entre machines/FS). Sans tri : ordre de compilation
-    // et « dernier compilé gagne » des collisions non déterministes, et surtout
-    // le PREMIER build (sans `.mangle-cache.json`) découvre les props `_mjs_*`
-    // dans un ordre variable → hashes différents pour un source identique. Tri
-    // final → build reproductible (cohérent avec les tris déjà posés sur les
-    // styles/anims/require_dir).
-    return out.sort()
+    return walk
   }
 }

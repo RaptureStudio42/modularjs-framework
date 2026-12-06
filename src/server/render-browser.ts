@@ -801,8 +801,9 @@ export const CLOSE_FLOOR_MS = 10000
 // 6. RENDERER — pool de pages Chromium
 // ============================================================================
 export interface BrowserRendererOptions {
-  /** `mjs build --cache` (prérendu) : la compilation de ce renderer est servie par le cache sur disque de la construction */
-  cache?: boolean
+  /** `mjs build --cache` (prérendu) : la compilation de ce renderer est servie par le cache sur disque de la construction ;
+   *  `'rebuild'` (`--cache=rebuild`) : elle ne le lit pas et le réécrit */
+  cache?: boolean | 'rebuild'
   /** Racine du projet — résout les chemins relatifs de `config` (même rôle que
    *  `configDir` partout ailleurs dans server/*.ts). */
   configDir: string
@@ -907,7 +908,7 @@ export async function createBrowserRenderer(config: MjsConfig, opts: BrowserRend
   // construction d'un moteur de rendu (`serverRender`) : les morceaux du runtime qui ne servent qu'au rendu serveur restent (cf. Bundler.rendersOnServer)
   // la compilation de la construction, reprise quand ce renderer aurait compilé la même (cf. `BrowserRendererOptions.compiled`)
   const reused  = reusableCompile(opts.compiled, { sourceDir, outputDir: workspace.outputDir, manifestPath: workspace.manifestPath, urlPrefix: workspace.urlPrefix, env: opts.env ?? 'dev' })
-  const bundler = reused?.bundler ?? new Bundler({ ...bundlerOpts, sourceDir, outputDir: workspace.outputDir, manifestPath: workspace.manifestPath, urlPrefix: workspace.urlPrefix, js: 'split', serverRender: true, cache: opts.cache === true, ...(opts.env ? { env: opts.env } : {}) })
+  const bundler = reused?.bundler ?? new Bundler({ ...bundlerOpts, sourceDir, outputDir: workspace.outputDir, manifestPath: workspace.manifestPath, urlPrefix: workspace.urlPrefix, js: 'split', serverRender: true, cache: opts.cache ?? false, ...(opts.env ? { env: opts.env } : {}) })
   // le Bundler de ce renderer se ferme avec lui ; celui d'une compilation reprise, jamais : son appelant le ferme
   const closeBundler = async (): Promise<void> => { if (!reused) await bundler.close() }
   let stats = reused?.stats

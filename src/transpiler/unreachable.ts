@@ -68,8 +68,10 @@ export function findUnreachableCode(ast: acorn.Node | null): UnreachableCode[] {
  *  fichier source d'une position du JavaScript analysé, `null` hors du code écrit par l'auteur (zone
  *  générée, carte de source muette) — rien n'est dit alors. `fichier` : le nom cité. Imprimé ici,
  *  comme les autres avertissements de compilation (printDiagnostic compte aussi dans un thread de
- *  travail) ; `lint.unreachable: false` coupe avant même la lecture de l'arbre. */
-export function warnUnreachableCode(ast: acorn.Node | null, lineOf: (offset: number) => number | null, file: string, lint?: LintToggles, colorsEnabled = false): void {
+ *  travail) ; `lint.unreachable: false` coupe avant même la lecture de l'arbre. `print` : où va la
+ *  ligne, imprimée ici par défaut ; un module compilé dans un ouvrier la rend au fil principal, qui
+ *  l'imprime à son tour (cf. Bundler.scriptModuleWork). */
+export function warnUnreachableCode(ast: acorn.Node | null, lineOf: (offset: number) => number | null, file: string, lint?: LintToggles, colorsEnabled = false, print = (line: string): void => printDiagnostic(line, colorsEnabled)): void {
   if (!ast || lint?.unreachable === false) return
   const said = new Set<number>()
   for (const code of findUnreachableCode(ast)) {
@@ -77,6 +79,6 @@ export function warnUnreachableCode(ast: acorn.Node | null, lineOf: (offset: num
     if (lineNo === null || said.has(lineNo)) continue
     said.add(lineNo)
     const line = typedLine('unreachable', t('transpiler.code-inaccessible', { file: file, line: lineNo, word: code.keyword }), lint)
-    if (line !== null) printDiagnostic(line, colorsEnabled)
+    if (line !== null) print(line)
   }
 }

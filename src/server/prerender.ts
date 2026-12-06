@@ -70,8 +70,9 @@ export interface PrerenderOverrides {
   /** Environnement du build appelant (`mjs build --prod`) — le prérendu recompile dans le
    *  VRAI dossier de sortie : sans lui, il repasserait ce build en développement. */
   env?: 'dev' | 'prod'
-  /** `mjs build --cache` : la compilation du prérendu est servie par le cache de la construction (cf. Bundler.loadDiskCache) */
-  cache?: boolean
+  /** `mjs build --cache` : la compilation du prérendu est servie par le cache de la construction (cf. Bundler.loadDiskCache) ;
+   *  `'rebuild'` (`--cache=rebuild`) : elle ne le lit pas et le réécrit */
+  cache?: boolean | 'rebuild'
   /** Compilation que la construction vient d'écrire dans le vrai dossier de sortie, avec le résultat de son `compile()` : chaque moteur
    *  rend dessus sans recompiler le projet quand il aurait compilé la même (cf. reusableCompile, render-compile-dir.ts) — sinon
    *  (`js: 'bundle'`, autres chemins, autre préfixe public) il compile à part, comme sans elle. Son `Bundler` reste à fermer par l'appelant */

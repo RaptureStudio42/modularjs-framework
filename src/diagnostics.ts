@@ -41,6 +41,7 @@ export type LintType =
   | 'propUnknown'
   | 'routeUnknown'
   | 'i18nKeyUnknown'
+  | 'methodUnknown'
 
 /** gravité d'un TYPE lint — jamais 'error' : une erreur de build fait échouer `mjs build`, elle
  *  n'est ni typée ni coupable (cf. paintError ci-dessous, pour ELLE seule). */
@@ -86,6 +87,7 @@ export const LINT_SEVERITY: Record<LintType, LintSeverity> = {
   propUnknown:      'warning',
   routeUnknown:     'warning',
   i18nKeyUnknown:   'warning',
+  methodUnknown:    'warning',
 }
 
 /** ordre de déclaration ci-dessus — une seule liste, consultée par la validation de config ET

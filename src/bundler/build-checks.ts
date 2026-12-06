@@ -145,6 +145,7 @@ export function checkProject(input: {
   dictionary:         ProjectDictionary | null
   lint?:              LintToggles
   incompleteRoutes?: boolean
+  preloadExcept?:    string[]
 }): string[] {
   const out  = [] as string[]
   const seen = new Set<string>()
@@ -212,6 +213,15 @@ export function checkProject(input: {
         push('routeUnknown', t('bundler.build-checks.link-dead', { file: c.file, line: link.line ?? undefined, href: link.href, path: path, fallback: fallback, suggestion: neighbor === null ? undefined : `#${neighbor}` }))
       }
     }
+  }
+
+  // 2 bis. pages sorties du préchargement (`routes.preloadExcept`) : une entrée qu'aucune page d'aucune table du projet ne prend, dans les
+  // conditions des liens — toute la table se connaît : une page d'une table calculée pourrait la prendre. Un avertissement sans type de
+  // contrôle (pas de `lint` pour le taire) : l'entrée se corrige ou se retire
+  const except = input.preloadExcept ?? []
+  if (except.length > 0 && !input.incompleteRoutes && !project.some((c) => c.checks.routesScript)) {
+    const hits = new Set(project.flatMap((c) => c.checks.exceptHits ?? []))
+    for (const entry of except) if (!hits.has(entry)) out.push(t('bundler.build-checks.preload-except-unknown', { entry }))
   }
 
   // 3. clés : le dictionnaire de la langue par défaut ; les libellés du framework (`mjs.…`) ont leur propre table

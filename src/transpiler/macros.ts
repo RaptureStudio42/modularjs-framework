@@ -2098,7 +2098,10 @@ export function processGlobalMacros(html: string, opts: { firstLine?: number; si
   // quel attribut en tête (`title="x"`). `nom=valeur`/`nom={…}` en 1ʳᵉ position = un attribut,
   // jamais une expression de balise valide (qui commence par `$`, un identifiant seul, une
   // parenthèse…) : erreur de build, rien émis en setup.
-  const ATTR_LIKE_RE = /^[A-Za-z_][\w-]*=/
+  // un mot de MJS écrit avec son signe (`:title="x"`, `:in=*fade`) aussi : Civet lit `:title` comme un symbole, l'affectation ne se
+  // compilait pas et la construction s'arrêtait sur une erreur illisible (« Assigning to rvalue », « Build failed »). `@nom=…` reste
+  // une expression (affectation à `this.nom` en Civet) ; un effet `*nom` est déjà refusé par sa passe (pas d'effet sur <@element>)
+  const ATTR_LIKE_RE = new RegExp('^(?:' + SIGN_RE + String.raw`)?[A-Za-z_][\w-]*=`)
   // Un attribut BOOLÉEN sans `=` en tête (`<@element hidden $tag>`)
   // échappait à ATTR_LIKE_RE (qui exige un `=`) : `hidden` ressemble à un identifiant nu ORDINAIRE
   // (aucun `$`/`{`/guillemet/µ/@ devant), avalé tel quel comme expression de balise, `$tag` fuyait

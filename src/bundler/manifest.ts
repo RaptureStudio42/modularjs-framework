@@ -11,6 +11,7 @@ import { FINGERPRINT_LENGTH } from './fingerprint.js'
 import { runtimeCallsCut, buildPureList, withMangleCacheLock } from './minify.js'
 import { DeliveredFiles, OUTPUT_MARK, bundleNeighborFiles } from './outputs.js'
 import type { Bundler } from './index.js'
+import type { BuildChecks } from '../transpiler/build-checks.js'
 
 /**
  * TABLE DES FICHIERS COMPACTE (`µPaths`, production) — forme d'une valeur et règle de lecture.
@@ -278,6 +279,8 @@ export function writeManifest(bundler: Bundler): void {
   // sa branche. Un préchargement coupé par le réseau laisserait l'échec du module dans la table des modules du navigateur (Firefox
   // précharge aussi les imports d'un `modulepreload`), et l'adresse neuve ne repointe que le fichier du composant
   const idle       = startTable !== null && bundler.blocksPreload === 'idle'
+  // les sections de traduction des pages préchargées au repos (cf. pageSections) : une ligne au manifeste seulement s'il y en a
+  const sections   = pageSections(bundler, manifestDeps)
   const preloadBlock = [
     `if (typeof document !== 'undefined') {`,
     `  const µHrefs = new Set([${eagerHrefsLiteral}]);`,
@@ -394,6 +397,9 @@ export function writeManifest(bundler: Bundler): void {
     // en même temps que lui (cf. µ._mjs_fxPrefetch, mjs_fx.ts) ; lues aussi par la file des pages d'une table de routes, qui laisse
     // à leur visite celles qui importent un module ou portent un effet (µ._mjs_routesIdle, mjs_router.ts), quand il y en a
     bundler.fxChunkPaths.size > 0 || (bundler['routesIdle'] && Object.values(manifestDeps).some(l => l.some(d => /[.]|^mjs_/.test(d)))) ? `µ.deps = µDeps;` : '',
+    // les sections de traduction des pages préchargées au repos, lues quand la page part (cf. pageSections) ; nom sans `_mjs_`, comme
+    // `µ._idle` : le manifeste n'est pas raccourci comme le cœur
+    Object.keys(sections).length > 0 ? `µ._pageSections = ${JSON.stringify(sections)};` : '',
     externalImport,
     bundler['preloadCalled'] ? `if (µ.Autoloader) { µ.Autoloader.preload = µPreload; }` : '',
     `if (µ.Autoloader) { µ.Autoloader.observe(document.body); }`,
@@ -859,4 +865,44 @@ export async function writeBundleManifest(bundler: Bundler): Promise<void> {
   // garde-fou ESM (cf. assertValidEsm) — même exigence que writeManifest().
   bundler['assertValidEsm'](newContent, basename(bundler.manifestPath))
   bundler['writeFileAtomicAlways'](bundler.manifestPath, newContent)
+}
+
+// pageSections() : les sections de traduction de chaque page qu'une table de routes confie au préchargement au repos (`idlePages` des
+// relevés : routes.preload "idle", hors routes.preloadExcept), publiées au manifeste (`µ._pageSections`) pour que le cœur les demande quand
+// la page part (bloc `<page-sections>`, mjs_router.ts et mjs_i18n.ts). Celles de son module (`@i18n`, sections en plus comprises), puis
+// celles des composants que son gabarit affiche, de proche en proche par la table des dépendances (µDeps : les balises que les gabarits
+// écrivent en toutes lettres, la seule liste que la construction connaît à coup sûr) — sans ceux d'une branche fermable (un `{if}`, demandés
+// à son ouverture), ni les pages d'une table imbriquée (aucune balise ne les nomme : elles partent au montage de leur layout). Une page qui
+// importe un module ou porte un effet est laissée, comme par le cœur : elle part à sa visite. Une page sans section n'y est pas ; une table
+// vide n'écrit rien, le manifeste reste celui d'avant, à l'octet. Clés et listes triées : deux builds du même code, même table
+export function pageSections(bundler: Bundler, deps: Record<string, string[]>): Record<string, string[]> {
+  const table = {} as Record<string, string[]>
+  const own   = new Map<string, string[]>()
+  const pages = new Set<string>()
+  for (const c of bundler['pendingChecks'] as { moduleName: string, checks: BuildChecks }[]) {
+    if ((c.checks.sections ?? []).length > 0) own.set(c.moduleName.toLowerCase(), c.checks.sections!)
+    for (const p of c.checks.idlePages ?? []) pages.add(p.toLowerCase())
+  }
+  if (own.size === 0 || pages.size === 0) return table
+  const lower          = new Map(Object.entries(deps).map(([k, v]) => [k.toLowerCase(), v]))
+  const closed         = new Map(Object.entries(bundler.manifestBranchDeps).map(([k, v]) => [k.toLowerCase(), new Set(v.map((n) => n.toLowerCase()))]))
+  const moduleOrEffect = (d: string) => /[.]|^mjs_/.test(d)
+  for (const page of [...pages].sort()) {
+    if ((lower.get(page) ?? []).some(moduleOrEffect)) continue
+    const found = new Set<string>()
+    const seen  = new Set([page])
+    const queue = [page]
+    while (queue.length > 0) {
+      const name = queue.shift()!
+      for (const s of own.get(name) ?? []) found.add(s)
+      for (const d of lower.get(name) ?? []) {
+        const k = d.toLowerCase()
+        if (moduleOrEffect(d) || closed.get(name)?.has(k) || seen.has(k)) continue
+        seen.add(k)
+        queue.push(k)
+      }
+    }
+    if (found.size > 0) table[page] = [...found].sort()
+  }
+  return table
 }

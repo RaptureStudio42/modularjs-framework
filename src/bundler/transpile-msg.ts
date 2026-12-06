@@ -13,6 +13,7 @@ import type { FontSizeSettings } from '../transpiler/font-size.js'
 import { printedTypedLines, type LintToggles } from '../diagnostics.js'
 import type { RuleAst } from '../transpiler/var-types.js'
 import type { ProjectEffect } from '../effects/catalog.js'
+import type { ScriptModuleMsg, ScriptModuleDone } from './index.js'
 import { collectEffectDefs } from './effects-files.js'
 import { t } from '../messages/index.js'
 import { Scanner, extractBalanced } from '../parser/index.js'
@@ -156,6 +157,8 @@ export interface TranspileMsg {
   reffetsAll?: boolean
   /** pages d'une table de routes, option d'appli `routes.preload` (cf. TranspileOpts.routesPreload) */
   routesPreload?: 'on' | 'idle' | 'off'
+  /** pages sorties du préchargement, option d'appli `routes.preloadExcept` (cf. TranspileOpts.routesPreloadExcept) */
+  routesPreloadExcept?: string[]
   /** objets de l'état, option d'appli `proxy` (cf. TranspileOpts.proxy) */
   proxy?: boolean
   /** taille du texte adaptée à l'écran, option d'appli `responsiveFontSize` (cf. TranspileOpts.responsiveFontSize) */
@@ -767,8 +770,13 @@ export function hotScriptFacts(js: string, output: string): { pure: boolean, ini
 }
 
 /** Exécute UN message de transpilation. Identique des deux côtés (worker ou processus
- *  principal) : c'est la seule définition de la projection et de `restHash`. */
-export async function transpileFromMsg(msg: TranspileMsg): Promise<TranspileMsgResult> {
+ *  principal) : c'est la seule définition de la projection et de `restHash`. Un module de script ou une classe
+ *  (`script-module`) passe par la partie pure de sa compilation (cf. Bundler.scriptModuleFromMsg), le Bundler chargé à la
+ *  première de ces demandes */
+export function transpileFromMsg(msg: TranspileMsg): Promise<TranspileMsgResult>
+export function transpileFromMsg(msg: TranspileMsg | ScriptModuleMsg): Promise<TranspileMsgResult | ScriptModuleDone>
+export async function transpileFromMsg(msg: TranspileMsg | ScriptModuleMsg): Promise<TranspileMsgResult | ScriptModuleDone> {
+  if (msg.type === 'script-module') return (await import('./index.js')).Bundler['scriptModuleFromMsg'](msg)
   const preResolved = msg.preResolvedAssets ?? {}
   // lignes étiquetées que CETTE transpilation imprime (compte propre au thread qui l'exécute) —
   // rendu au bundler, qui décide avec la CLI de la ligne d'aide de fin de bilan
@@ -806,6 +814,7 @@ export async function transpileFromMsg(msg: TranspileMsg): Promise<TranspileMsgR
     derivedPrecise: msg.derivedPrecise,
     reffetsAll: msg.reffetsAll,
     routesPreload: msg.routesPreload,
+    routesPreloadExcept: msg.routesPreloadExcept,
     proxy: msg.proxy,
     responsiveFontSize: msg.responsiveFontSize,
     // la construction voit tous les fichiers : elle juge en fin de tour une transition écrite avec un réglage sans nom (cf. Bundler.compile, étape 11)

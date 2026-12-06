@@ -197,10 +197,12 @@ export function tagReader(s: string): TagReader {
       else if (c !== ' ' && c !== '\t' && c !== '\n' && c !== '\r') {
         before = c
         // un `#` hors `#nom` et `#{` : le compilateur lit la fin de sa ligne comme un commentaire (extractBalanced), ses guillemets
-        // n'y ouvrent rien, ses accolades comptent
+        // n'y ouvrent rien, ses accolades comptent ; son texte est relevé jusqu'à la fin de la ligne (braceCode le coupe à la fin de
+        // l'accolade)
         if (zones && c === '#' && i >= hash && !/[a-zA-Z_{]/.test(s[i + 1] ?? '')) {
           const e = s.indexOf('\n', i)
           hash    = e === -1 ? s.length : e
+          zone(i, hash)
         }
       }
     }
@@ -300,7 +302,7 @@ export function tagReader(s: string): TagReader {
     head       = -1
     if (!safe) return { end, code: null }
     const code = s.slice(start, end).split('')
-    for (let k = 0; k < read.length; k += 2) for (let j = read[k]; j < read[k + 1]; j++) if (s[j] !== '\n') code[j - start] = ' '
+    for (let k = 0; k < read.length; k += 2) for (let j = read[k]; j < Math.min(read[k + 1], end); j++) if (s[j] !== '\n') code[j - start] = ' '
     return { end, code: code.join('') }
   }
 

@@ -1374,6 +1374,10 @@
     link.onload = function() { µ._mjs_routesPre = null; µ._idle(next); };
     link.onerror = function() { var f = A._mjs_failed = A._mjs_failed || {}; µ._mjs_routesPre = null; f['mjs-' + n] = (f['mjs-' + n] || 0) + 1; µ._idle(next); };
     document.head.appendChild(link);
+    // <page-sections>
+    // ses sections de traduction partent avec elle, sans rien appliquer avant la visite (µ._pageSections, publié par le manifeste ; mjs_i18n.ts)
+    if (µ._mjs_i18nPreload) { µ._mjs_i18nPreload(n); }
+    // </page-sections>
   };
   µ._idle(next);
 };

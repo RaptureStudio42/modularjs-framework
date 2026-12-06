@@ -100,8 +100,9 @@ export interface SSRRendererOptions {
    *  RECOMPILE — dans le vrai dossier de sortie quand l'appelant lui en donne un : sans
    *  cette clé, il repasserait le build de l'appelant en développement. */
   env?: 'dev' | 'prod'
-  /** `mjs build --cache` (prérendu) : la compilation de ce renderer est servie par le cache sur disque de la construction */
-  cache?: boolean
+  /** `mjs build --cache` (prérendu) : la compilation de ce renderer est servie par le cache sur disque de la construction ;
+   *  `'rebuild'` (`--cache=rebuild`) : elle ne le lit pas et le réécrit */
+  cache?: boolean | 'rebuild'
   /** BUG D'INTÉGRATION — MANQUANT avant ce correctif : sans cette
    *  transmission, un projet avec `i18n/` + `mjs.config.json` → `i18n` ne
    *  voyait JAMAIS `µ._i18nData` dans le bundle SSR (le `Bundler` interne ne

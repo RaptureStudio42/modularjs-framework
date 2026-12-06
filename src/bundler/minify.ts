@@ -462,6 +462,26 @@ export function withMangleCacheLock<T>(cache: object | undefined, fn: () => Prom
 }
 
 // ============================================================================
+// NOMS FIGÉS : copie du cache des noms courts qu'une minification lit sans y écrire ni attendre son tour
+//
+// Le bundler en donne une aux unités dont chaque propriété `_mjs_*` relevée a déjà son nom court (cf.
+// Bundler.flushPendingMinifyTasks) : esbuild n'a aucun nom à y créer, le code rendu ne dépend que de ces noms,
+// plusieurs de ces minifications partent donc ensemble, sans le verrou ci-dessus. Un nom créé malgré tout (propriété
+// que le relevé n'a pas vue) aurait pu prendre celui qu'une autre minification en vol donne au même instant : rien
+// n'est fusionné, la minification s'arrête sur FrozenNameCreatedError, que le bundler rattrape en la rejouant à son
+// rang, sur le cache des noms lui-même.
+// ============================================================================
+const frozenCaches = new WeakSet<object>()
+
+export function frozenMangleCache(cache: Record<string, string | false>): Record<string, string | false> {
+  const copy = { ...cache }
+  frozenCaches.add(copy)
+  return copy
+}
+
+export class FrozenNameCreatedError extends Error {}
+
+// ============================================================================
 // NOMS RÉSERVÉS DU CACHE : les noms qu'une instance de composant porte PAR NOM
 //
 // Le runtime lit des propriétés d'instance par leur nom, sans qu'aucun accès pointé ne le dise au
@@ -1161,7 +1181,9 @@ export async function minifyJs(
   // parallèle de s'assigner le MÊME nom court à deux propriétés `_mjs_*`
   // DIFFÉRENTES. Sans mangleCache (dev, ou minify sans mangle de props), pas
   // de verrou : `withMangleCacheLock` exécute alors directement, sans file.
-  return withMangleCacheLock(useMangleCache ? opts.mangleCache : undefined, async () => {
+  // copie figée du cache des noms (cf. frozenMangleCache) : ni verrou ni fusion, le cache rendu doit être celui donné
+  const frozen = useMangleCache && frozenCaches.has(opts.mangleCache!)
+  return withMangleCacheLock(useMangleCache && !frozen ? opts.mangleCache : undefined, async () => {
     const result = await transform(text, {
       minify: true,
       target: 'es2022',
@@ -1221,9 +1243,14 @@ export async function minifyJs(
     })
 
     // Merge les nouvelles entrées du cache (esbuild en ajoute) dans l'objet
-    // partagé pour que les compilations suivantes voient les mêmes mappings.
+    // partagé pour que les compilations suivantes voient les mêmes mappings ; copie figée : rien à fusionner, un nom créé est une erreur
+    // (FrozenNameCreatedError) que le bundler rattrape en rejouant la minification sur le cache des noms
     if (useMangleCache && result.mangleCache) {
-      Object.assign(opts.mangleCache!, result.mangleCache)
+      const given   = opts.mangleCache!
+      const back    = result.mangleCache
+      const created = frozen ? Object.keys(back).filter(prop => !Object.hasOwn(given, prop) || given[prop] !== back[prop]) : []
+      if (created.length > 0) throw new FrozenNameCreatedError(t('bundler.minify.name-created-frozen', { file: opts.filename ?? '<unknown>', props: created.sort().join(', ') }))
+      if (!frozen) Object.assign(given, back)
     }
 
     const out: MinifyResult = {

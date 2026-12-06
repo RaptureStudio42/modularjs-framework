@@ -1065,6 +1065,47 @@ var __i18nFallbackWarned = new Set();
     return promise;
   }
 };
+// <page-sections>
+// LES SECTIONS D'UNE PAGE PRÉCHARGÉE AU REPOS — quand une page d'une table de routes part au repos (µ._mjs_routesIdle, mjs_router.ts), ses
+// sections de traduction partent avec elle : celles que la construction publie pour elle (`µ._pageSections`, manifeste : son module et les
+// composants que son gabarit affiche), dans la langue affichée, et dans la langue par défaut quand elle diffère (les replis de clé).
+// Rangées là où la visite les lit (cache-singleton `µ._i18nCache`, dictionnaire de la langue) : elle n'en redemande aucune. Une section
+// déjà demandée dans la langue affichée — un composant monté la déclare, une lecture l'a demandée — ou déjà ratée n'est pas reprise :
+// rien de neuf à faire partir, et rien ne se redessine avant la visite (l'arrivée ne prévient, comme celle de `_ensure`, que les
+// composants qui attendent la section). Hors de `_ensure`, dont l'échec se dit et se retient : ici, un échec ne dit rien et ne marque
+// rien, l'entrée quitte le cache et la visite la redemande ; un composant monté pendant le vol, qui l'attendait, la redemande aussitôt
+// par `_ensure`. Bloc retiré du cœur par la construction sans page au repos ou sans section
+µ._mjs_i18nPreload = function(page) {
+  var all = µ._pageSections, lang = __i18nEffectiveLang(), def = µ._i18nData.default;
+  var sections = all && Object.prototype.hasOwnProperty.call(all, page) ? all[page] : null;
+  if (!sections || !lang || typeof fetch !== 'function') { return; }
+  sections.forEach(function(section) {
+    if (µ._i18nCache.get(lang + '/' + section) || __i18nFailures[lang + '/' + section]) { return; }
+    (def && def !== lang ? [lang, def] : [lang]).forEach(function(l) {
+      var key = l + '/' + section, name = __i18nSectionName(__i18nSectionsOf(l), section), promise;
+      if (!name || µ._i18nCache.get(key)) { return; }
+      promise = fetch(__i18nSectionUrl(l, name)).then(function(res) {
+        if (!res || !res.ok) { throw res; }
+        return res.json();
+      }).then(function(json) {
+        var e = µ._i18nCache.get(key);
+        json = __i18nBare(json);
+        µ._mjs_i18nDictOf(l)[section] = json;
+        if (e) { e.data = json; }
+        __i18nWake(l, section, l !== lang);
+        return json;
+      }, function(err) {
+        var set = µ._mjs_i18nSectionComps.get(section);
+        if (µ._i18nCache.get(key) && µ._i18nCache.get(key).promise === promise) { µ._i18nCache.delete(key); }
+        if (set && set.size) { return µ.i18n._ensure(l, section); }
+        throw err;
+      });
+      promise.catch(function() {});
+      µ._i18nCache.set(key, { promise: promise, data: null });
+    });
+  });
+};
+// </page-sections>
 
 // <i18n-packs>
 // PLUSIEURS SECTIONS PAR MODULE — `@i18n 'accueil' 'onglets-admin'`. Bloc retiré du cœur par le build (bundleRuntime) tant qu'aucune unité

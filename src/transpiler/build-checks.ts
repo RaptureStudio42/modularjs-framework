@@ -4,6 +4,7 @@
 // les autres : le bundler croise ces relevés une fois le projet compilé (bundler/build-checks.ts). Les relevés sont larges (dans le doute, un
 // nom de plus ne fait taire qu'un avertissement, une lecture que l'analyse ne nomme pas les fait tous taire) ; une ligne vient des positions
 // du parseur ou du texte même de l'appel, sinon elle manque
+// Le contrôle methodUnknown se fait, lui, sur le fichier seul, à sa compilation (unreadMembers, unknownMethodCalls), avec les mêmes lectures
 
 import type * as acorn from 'acorn'
 import { preprocess } from '../generator/compile.js'
@@ -12,6 +13,7 @@ import { tagReader } from './tag-reader.js'
 import { MASK_STRINGS_AND_COMMENTS_RE } from './lint.js'
 import type { LinkSeen, ProjectTagSeen } from '../parser/index.js'
 import { replaceBlocks } from '../mask.js'
+import { OBJECT_PROTOTYPE_NAMES } from '../handler-reference.js'
 
 /** une clé `µt('…')` écrite en dur, telle que le compilateur la réécrit (préfixe de section posé, `/` de tête retiré) */
 export interface I18nKeySeen {
@@ -58,6 +60,12 @@ export interface BuildChecks {
   routeTargets?: Array<{ name: string, line: number }>
   /** la ligne du premier `@routes` de la source */
   scriptRoutesLine?: number
+  /** les entrées de `routes.preloadExcept` qui prennent une page de sa table : la construction signale celles qu'aucune table ne prend */
+  exceptHits?: string[]
+  /** les pages de sa table qu'il confie au préchargement au repos (`µ._mjs_routesIdle`) : la construction publie leurs sections */
+  idlePages?: string[]
+  /** les sections de traduction qu'il déclare (`@i18n 'a' 'b'`) : publiées pour les pages préchargées au repos (cf. pageSections, manifest.ts) */
+  sections?: string[]
   /** le composant nomme `routes` autrement que par une table écrite en toutes lettres, ou laisse le composant à un code qui pourrait la
    *  remplir (cf. scriptRoutes, templateNamesRoutes) : la table du projet ne se connaît pas, tout lien peut y mener */
   routesScript: boolean
@@ -286,15 +294,8 @@ export function scriptRouteTargets(ast: acorn.Node | null): string[] {
   return [...targets]
 }
 
-/** les chemins que le script donne à `@routes` en toutes lettres — `@routes = 'vue': '/a': 'x'`, `@routes['vue'] = '/a': 'x'`,
- *  `@routes['vue']['/a'] = 'x'`, sur `this` lui-même ; `null` dès que le script nomme `routes` autrement (lue, passée, étalée, tirée de
- *  `@` par déstructuration, par un autre nom de `@` comme `@@routes` ou `self.routes`, citée dans une chaîne, une clé ou une variable), ou
- *  laisse le composant à un code qui pourrait la remplir sans la nommer (`@` passé à une fonction, rangé dans une table ou une propriété,
- *  `Object.assign @, …`, `@[nom]`, `eval`) : la table se calcule et peut prendre tout lien ; `[]` sans `@routes`. Sans arbre (script
- *  qu'acorn ne lit pas), toute mention de `routes`, et tout `this` qui ne lit pas une propriété nommée, comptent pour une table calculée */
-export function scriptRoutes(js: string, ast: acorn.Node | null): string[] | null {
-  if (!ast) return ROUTES_RE.test(js) || /\b(?:eval|Function)\b|\b(?:this|_mjsThis)\b(?!\s*\??\.\s*[A-Za-z_$])/.test(js) ? null : []
-  // les noms donnés au composant, de proche en proche
+// les noms donnés au composant, de proche en proche : `self = this`, le `_mjsThis` du sucre `@@`
+function componentAliases(ast: acorn.Node): Set<string> {
   const alias = new Set<string>(['_mjsThis'])
   for (let size = -1; size !== alias.size;) {
     size = alias.size
@@ -303,6 +304,18 @@ export function scriptRoutes(js: string, ast: acorn.Node | null): string[] | nul
       else if (n.type === 'AssignmentExpression' && n.left?.type === 'Identifier' && isComponent(n.right, alias)) alias.add(n.left.name)
     })
   }
+  return alias
+}
+
+/** les chemins que le script donne à `@routes` en toutes lettres — `@routes = 'vue': '/a': 'x'`, `@routes['vue'] = '/a': 'x'`,
+ *  `@routes['vue']['/a'] = 'x'`, sur `this` lui-même ; `null` dès que le script nomme `routes` autrement (lue, passée, étalée, tirée de
+ *  `@` par déstructuration, par un autre nom de `@` comme `@@routes` ou `self.routes`, citée dans une chaîne, une clé ou une variable), ou
+ *  laisse le composant à un code qui pourrait la remplir sans la nommer (`@` passé à une fonction, rangé dans une table ou une propriété,
+ *  `Object.assign @, …`, `@[nom]`, `eval`) : la table se calcule et peut prendre tout lien ; `[]` sans `@routes`. Sans arbre (script
+ *  qu'acorn ne lit pas), toute mention de `routes`, et tout `this` qui ne lit pas une propriété nommée, comptent pour une table calculée */
+export function scriptRoutes(js: string, ast: acorn.Node | null): string[] | null {
+  if (!ast) return ROUTES_RE.test(js) || /\b(?:eval|Function)\b|\b(?:this|_mjsThis)\b(?!\s*\??\.\s*[A-Za-z_$])/.test(js) ? null : []
+  const alias = componentAliases(ast)
   // les tables écrites en toutes lettres sur `this` : leurs chemins, et les nœuds qui y nomment `routes`, une vue ou un chemin
   const isRoutes   = (n: any) => n?.type === 'MemberExpression' && n.object?.type === 'ThisExpression' && literalKey(n.property, n.computed) === 'routes'
   const recognized = new Set<any>()
@@ -387,6 +400,92 @@ export function templateNamesRoutes(html: string): boolean {
   return false
 }
 
+// le contrôle methodUnknown : les appels `@nom(` d'un gabarit vers une méthode que rien ne donne au composant, dits sauf quand il peut
+// tenir un membre que la construction ne lit pas
+
+// les membres qu'un composant tient de sa balise selon TypeScript 5.9.3 (`typescript/lib/lib.dom.d.ts`) : ceux de HTMLElement et de sa
+// chaîne (Element, Node, EventTarget et les mélanges ARIAMixin, Animatable, ChildNode, NonDocumentTypeChildNode, ParentNode, Slottable,
+// ElementCSSInlineStyle, ElementContentEditable, GlobalEventHandlers, HTMLOrSVGElement), plus ceux que Chromium 149, Firefox 151 ou
+// Safari 26.5 offrent sans que cette version les déclare (`moveBefore`, `setHTML`, `ariaNotify`, `setCapture`, `cue`, des gestionnaires
+// `on…`…) ; tests/gabarit-appel-methode-absente-averti.test.ts relit lib.dom.d.ts, appelle aussi chacun de ces membres récents, et
+// vérifie qu'aucun n'est averti
+const ELEMENT_MEMBERS: ReadonlySet<string> = new Set(['ATTRIBUTE_NODE', 'CDATA_SECTION_NODE', 'COMMENT_NODE', 'DOCUMENT_FRAGMENT_NODE', 'DOCUMENT_NODE', 'DOCUMENT_POSITION_CONTAINED_BY', 'DOCUMENT_POSITION_CONTAINS', 'DOCUMENT_POSITION_DISCONNECTED', 'DOCUMENT_POSITION_FOLLOWING', 'DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC', 'DOCUMENT_POSITION_PRECEDING', 'DOCUMENT_TYPE_NODE', 'ELEMENT_NODE', 'ENTITY_NODE', 'ENTITY_REFERENCE_NODE', 'NOTATION_NODE', 'PROCESSING_INSTRUCTION_NODE', 'TEXT_NODE', 'accessKey', 'accessKeyLabel', 'activeViewTransition', 'addEventListener', 'after', 'animate', 'append', 'appendChild', 'ariaActiveDescendantElement', 'ariaAtomic', 'ariaAutoComplete', 'ariaBrailleLabel', 'ariaBrailleRoleDescription', 'ariaBusy', 'ariaChecked', 'ariaColCount', 'ariaColIndex', 'ariaColIndexText', 'ariaColSpan', 'ariaControlsElements', 'ariaCurrent', 'ariaDescribedByElements', 'ariaDescription', 'ariaDetailsElements', 'ariaDisabled', 'ariaErrorMessageElements', 'ariaExpanded', 'ariaFlowToElements', 'ariaHasPopup', 'ariaHidden', 'ariaInvalid', 'ariaKeyShortcuts', 'ariaLabel', 'ariaLabelledByElements', 'ariaLevel', 'ariaLive', 'ariaModal', 'ariaMultiLine', 'ariaMultiSelectable', 'ariaNotify', 'ariaOrientation', 'ariaOwnsElements', 'ariaPlaceholder', 'ariaPosInSet', 'ariaPressed', 'ariaReadOnly', 'ariaRelevant', 'ariaRequired', 'ariaRoleDescription', 'ariaRowCount', 'ariaRowIndex', 'ariaRowIndexText', 'ariaRowSpan', 'ariaSelected', 'ariaSetSize', 'ariaSort', 'ariaValueMax', 'ariaValueMin', 'ariaValueNow', 'ariaValueText', 'assignedSlot', 'attachInternals', 'attachShadow', 'attributeStyleMap', 'attributes', 'autocapitalize', 'autocorrect', 'autofocus', 'baseURI', 'before', 'blur', 'checkVisibility', 'childElementCount', 'childNodes', 'children', 'classList', 'className', 'click', 'clientHeight', 'clientLeft', 'clientTop', 'clientWidth', 'cloneNode', 'closest', 'compareDocumentPosition', 'computedStyleMap', 'contains', 'contentEditable', 'cue', 'cuebackground', 'currentCSSZoom', 'customElementRegistry', 'dataset', 'dir', 'dispatchEvent', 'draggable', 'editContext', 'elementTiming', 'enterKeyHint', 'firstChild', 'firstElementChild', 'focus', 'getAnimations', 'getAttribute', 'getAttributeNS', 'getAttributeNames', 'getAttributeNode', 'getAttributeNodeNS', 'getBoundingClientRect', 'getClientRects', 'getElementsByClassName', 'getElementsByTagName', 'getElementsByTagNameNS', 'getHTML', 'getRootNode', 'hasAttribute', 'hasAttributeNS', 'hasAttributes', 'hasChildNodes', 'hasPointerCapture', 'hidden', 'hidePopover', 'id', 'inert', 'innerHTML', 'innerText', 'inputMode', 'insertAdjacentElement', 'insertAdjacentHTML', 'insertAdjacentText', 'insertBefore', 'isConnected', 'isContentEditable', 'isDefaultNamespace', 'isEqualNode', 'isSameNode', 'lang', 'lastChild', 'lastElementChild', 'localName', 'lookupNamespaceURI', 'lookupPrefix', 'matches', 'moveBefore', 'namespaceURI', 'nextElementSibling', 'nextSibling', 'nodeName', 'nodeType', 'nodeValue', 'nonce', 'normalize', 'offsetHeight', 'offsetLeft', 'offsetParent', 'offsetTop', 'offsetWidth', 'onabort', 'onanimationcancel', 'onanimationend', 'onanimationiteration', 'onanimationstart', 'onauxclick', 'onbeforecopy', 'onbeforecut', 'onbeforeinput', 'onbeforeload', 'onbeforematch', 'onbeforepaste', 'onbeforetoggle', 'onbeforexrselect', 'onblur', 'oncancel', 'oncanplay', 'oncanplaythrough', 'onchange', 'onclick', 'onclose', 'oncommand', 'oncontentvisibilityautostatechange', 'oncontextlost', 'oncontextmenu', 'oncontextrestored', 'oncopy', 'oncuechange', 'oncut', 'ondblclick', 'ondrag', 'ondragend', 'ondragenter', 'ondragexit', 'ondragleave', 'ondragover', 'ondragstart', 'ondrop', 'ondurationchange', 'onemptied', 'onended', 'onerror', 'onfocus', 'onfocusin', 'onfocusout', 'onformdata', 'onfullscreenchange', 'onfullscreenerror', 'ongotpointercapture', 'oninput', 'oninvalid', 'onkeydown', 'onkeypress', 'onkeyup', 'onload', 'onloadeddata', 'onloadedmetadata', 'onloadstart', 'onlostpointercapture', 'onmousedown', 'onmouseenter', 'onmouseleave', 'onmousemove', 'onmouseout', 'onmouseover', 'onmouseup', 'onmousewheel', 'onmozfullscreenchange', 'onmozfullscreenerror', 'onpaste', 'onpause', 'onplay', 'onplaying', 'onpointercancel', 'onpointerdown', 'onpointerenter', 'onpointerleave', 'onpointermove', 'onpointerout', 'onpointerover', 'onpointerrawupdate', 'onpointerup', 'onprogress', 'onratechange', 'onreset', 'onresize', 'onscroll', 'onscrollend', 'onscrollsnapchange', 'onscrollsnapchanging', 'onsearch', 'onsecuritypolicyviolation', 'onseeked', 'onseeking', 'onselect', 'onselectionchange', 'onselectstart', 'onslotchange', 'onstalled', 'onsubmit', 'onsuspend', 'ontimeupdate', 'ontoggle', 'ontouchcancel', 'ontouchend', 'ontouchmove', 'ontouchstart', 'ontransitioncancel', 'ontransitionend', 'ontransitionrun', 'ontransitionstart', 'onvolumechange', 'onwaiting', 'onwebkitanimationend', 'onwebkitanimationiteration', 'onwebkitanimationstart', 'onwebkitfullscreenchange', 'onwebkitfullscreenerror', 'onwebkitmouseforcechanged', 'onwebkitmouseforcedown', 'onwebkitmouseforceup', 'onwebkitmouseforcewillbegin', 'onwebkittransitionend', 'onwheel', 'outerHTML', 'outerText', 'ownerDocument', 'parentElement', 'parentNode', 'part', 'popover', 'prefix', 'prepend', 'previousElementSibling', 'previousSibling', 'pseudo', 'querySelector', 'querySelectorAll', 'releaseCapture', 'releasePointerCapture', 'remove', 'removeAttribute', 'removeAttributeNS', 'removeAttributeNode', 'removeChild', 'removeEventListener', 'replaceChild', 'replaceChildren', 'replaceWith', 'requestFullscreen', 'requestPointerLock', 'role', 'scroll', 'scrollBy', 'scrollHeight', 'scrollIntoView', 'scrollIntoViewIfNeeded', 'scrollLeft', 'scrollLeftMax', 'scrollTo', 'scrollTop', 'scrollTopMax', 'scrollWidth', 'setAttribute', 'setAttributeNS', 'setAttributeNode', 'setAttributeNodeNS', 'setCapture', 'setHTML', 'setHTMLUnsafe', 'setPointerCapture', 'shadowRoot', 'showPopover', 'slot', 'spellcheck', 'startViewTransition', 'style', 'tabIndex', 'tagName', 'textContent', 'title', 'toggleAttribute', 'togglePopover', 'translate', 'virtualKeyboardPolicy', 'webkitMatchesSelector', 'webkitdropzone', 'when', 'writingSuggestions'])
+
+// les membres que ModularJS pose sur toute balise de composant, hors de ses noms `_mjs…` : ceux de la classe µ.Element (`_set` et les
+// rappels de l'élément personnalisé, runtime/mjs_element.ts), `init` (le script, cf. template.ts), `isMirror` (mjs_clone.ts) et ceux du
+// socle d'un composant associé au formulaire (mjs_form_associated.ts) ; le même test relit le cœur
+const CORE_MEMBERS: ReadonlySet<string> = new Set(['_set', 'init', 'connectedCallback', 'disconnectedCallback', 'isMirror', 'internals', 'form', 'validity', 'validationMessage', 'willValidate', 'checkValidity', 'reportValidity', 'setCustomValidity', 'formDisabledCallback', 'attributeChangedCallback'])
+
+// un `@nom` du code d'une accolade tel que le compilateur le réécrit en `this.nom` (ni `.@x`, ni `x@y`, ni `@$x`), ou un `@@nom`
+const AT_NAME_RE = /(?<![\w$.@])(@@?)([A-Za-z_][\w$]*)/g
+
+// les blocs du gabarit qui ne sont pas lus : commentaires, documentation (`<pre>`, `<code>`, `<@@code>`) et éléments à texte brut
+const UNREAD_BLOCKS = ['<!--', 'pre', 'code', '@@code', 'script', 'style', 'textarea', 'xmp', 'iframe', 'noembed', 'noframes', 'plaintext']
+
+// un prototype nommé dans le code : `µ.Element.prototype.x = …` pose une méthode sur toute balise de composant
+const PROTOTYPE_RE = /\b(?:prototype|__proto__|setPrototypeOf)\b/
+
+// un appel d'une classe globale du projet qui reçoit `n` (`µNom.f(@)`, `µNom.a.b(x, @)`, `µNom.f?(@)`, écrits `µ.Nom.…` par le
+// compilateur) : la classe n'est pas le cœur, elle peut poser un membre sur ce qu'elle reçoit
+function classCall(p: any, n: any, classes: ReadonlySet<string>): boolean {
+  if (p?.type !== 'CallExpression' || p.callee === n) return false
+  for (let c = p.callee; c?.type === 'MemberExpression' || c?.type === 'ChainExpression'; c = c.type === 'MemberExpression' ? c.object : c.expression) {
+    if (c.type === 'MemberExpression' && c.object?.type === 'Identifier' && c.object.name === 'µ') return classes.has(literalKey(c.property, c.computed) ?? '')
+  }
+  return false
+}
+
+/** le composant peut-il tenir un membre que la construction ne lit pas : son script le laisse à un code qui pourrait lui en poser un sans
+ *  le nommer (`@` passé à une fonction hors du cœur `µ.…` ou à une méthode d'une classe globale du projet, `µNom.f(@)` — `classes` : leurs
+ *  noms —, rangé dans une table ou une propriété, étalé, `@[nom]`, `Object.assign @, …`, `eval` — même lecture que scriptRoutes ; sans
+ *  arbre, tout `this` qui ne lit pas une propriété nommée), ou un de ses codes écrits (`<script>`, `<script module>`, chaînes et
+ *  commentaires ôtés) nomme un prototype */
+export function unreadMembers(js: string, ast: acorn.Node | null, written: string[], classes: ReadonlySet<string>): boolean {
+  if (written.some((code) => PROTOTYPE_RE.test(code.replace(MASK_STRINGS_AND_COMMENTS_RE, ' ')))) return true
+  if (!ast) return /\b(?:eval|Function)\b|\b(?:this|_mjsThis)\b(?!\s*\??\.\s*[A-Za-z_$])/.test(js)
+  const alias = componentAliases(ast)
+  let leaves  = false
+  walk.fullAncestor(ast, (n: any, _walkState: unknown, ancestors: any[]) => {
+    if (leaves) return
+    const p = ancestors.at(-2)
+    if (n.type === 'Identifier' && (n.name === 'eval' || n.name === 'Function')) leaves = true
+    else if (isComponent(n, alias) && !(n.type === 'Identifier' && isName(n, p)) && !(p && carries(p, n)) && (!safeContext(n, p) || classCall(p, n, classes))) leaves = true
+  })
+  return leaves
+}
+
+/** les appels `@nom(…)` du gabarit (partiels versés compris) vers un nom que rien ne donne au composant, une fois par nom, à sa première
+ *  place (`line` : indice de sa ligne dans `html`, 0 pour la première) ; le code de chaque accolade lu comme le compilateur le lit
+ *  (tagReader.braceCode : texte, attribut, `:class{…}`, gestionnaire d'événement, bloc), hors des blocs qui ne sont pas lus. Connus :
+ *  `known` (les méthodes du `<script>` et de ses partiels), tout `@nom` que le gabarit écrit sans l'appeler aussitôt (écrit, lié, lu,
+ *  `@nom?.()`), tout `@@nom`, un membre du cœur (`_mjs…`, CORE_MEMBERS) ou de la balise (ELEMENT_MEMBERS, `Object.prototype`, préfixes
+ *  `webkit`, `moz` et `ms`). Rien n'est rendu quand le gabarit laisse le composant à un code qui pourrait lui poser un membre (`{f(@)}`,
+ *  `{@[nom]}`, `{@}`, `eval`, cf. FREE_COMPONENT_RE) ou qu'une accolade peut se lire autrement (braceCode rend null) */
+export function unknownMethodCalls(html: string, known: ReadonlySet<string>): Array<{ name: string, line: number }> {
+  if (!/@[A-Za-z_][\w$]*\(/.test(html)) return []
+  const text   = replaceBlocks(html, UNREAD_BLOCKS, blank)
+  const reader = tagReader(text)
+  const calls  = new Map<string, number>()
+  const named  = new Set<string>()
+  for (let i = text.indexOf('{'); i !== -1; i = text.indexOf('{', i + 1)) {
+    const { end, code } = reader.braceCode(i + 1)
+    if (code === null || FREE_COMPONENT_RE.test(code)) return []
+    for (const m of code.matchAll(AT_NAME_RE)) {
+      if (m[1] === '@' && code[m.index + m[0].length] === '(') {
+        if (!calls.has(m[2])) calls.set(m[2], i + 1 + m.index)
+      }
+      else named.add(m[2])
+    }
+    i = Math.max(i, end - 1)
+  }
+  const absent = [] as Array<{ name: string, line: number }>
+  for (const [name, at] of calls) {
+    if (known.has(name) || named.has(name) || name.startsWith('_mjs') || CORE_MEMBERS.has(name) || ELEMENT_MEMBERS.has(name) || OBJECT_PROTOTYPE_NAMES.has(name) || /^(?:webkit|moz|ms)[A-Z]/.test(name)) continue
+    absent.push({ name, line: text.slice(0, at).split('\n').length - 1 })
+  }
+  return absent
+}
+
 /** le relevé d'un composant (cf. BuildChecks) */
 export function collectBuildChecks(input: {
   /** le fichier tel qu'écrit */
@@ -414,6 +513,12 @@ export function collectBuildChecks(input: {
   views?: string[]
   /** les blocs `<routes target>`, avec leur ligne */
   routeTargets?: Array<{ name: string, line: number }>
+  /** les entrées de `routes.preloadExcept` qui prennent une page de sa table */
+  exceptHits?: string[]
+  /** les pages de sa table confiées au préchargement au repos */
+  idlePages?: string[]
+  /** les sections de traduction qu'il déclare */
+  sections?: string[]
 }): BuildChecks {
   const source   = input.source
   const read     = attributeReads([source, input.html, ...input.texts, ...input.styles].join('\n'), true)
@@ -440,5 +545,5 @@ export function collectBuildChecks(input: {
   const lines        = fileLines(input.links, sameHtml, input.hostHtml, input.htmlStartLine)
   const links        = input.links.map((l, i) => ({ href: l.href, line: lines[i] }))
   const routesScript = input.scriptRoutes === null || templateNamesRoutes(input.html) || ROUTES_RE.test(input.moduleCode)
-  return { props, targets, tags, keys, links, routes: [...input.routes, ...(input.scriptRoutes ?? [])], routesScript, scriptRouteTargets: input.scriptRouteTargets ?? [], views: input.views, routeTargets: input.routeTargets ?? [], scriptRoutesLine: input.source.slice(0, Math.max(0, input.source.search(/@routes\b/))).split('\n').length }
+  return { props, targets, tags, keys, links, routes: [...input.routes, ...(input.scriptRoutes ?? [])], routesScript, scriptRouteTargets: input.scriptRouteTargets ?? [], views: input.views, routeTargets: input.routeTargets ?? [], exceptHits: input.exceptHits ?? [], idlePages: input.idlePages ?? [], sections: input.sections ?? [], scriptRoutesLine: input.source.slice(0, Math.max(0, input.source.search(/@routes\b/))).split('\n').length }
 }

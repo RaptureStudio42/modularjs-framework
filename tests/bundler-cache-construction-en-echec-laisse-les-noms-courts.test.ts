@@ -49,7 +49,7 @@ async function construire(root: string, env: 'dev' | 'prod', cache: boolean, enE
       b.flushPendingMinifyTasks = async function (withCached: boolean): Promise<void> {
         if (withCached) {
           suivie = this.mangleTrailOn()
-          for (const task of this.pendingMinifyTasks) if (task.stem === enEchec) task.run = async () => { throw new Error(`minification de ${enEchec} en échec`) }
+          for (const task of this.pendingMinifyTasks) if (task.stem === enEchec) task.minify = async () => { throw new Error(`minification de ${enEchec} en échec`) }
         }
         return flush.call(this, withCached)
       }

@@ -318,7 +318,8 @@ interface Args {
   json?: boolean
   /** `--cache` : `mjs build` ne recompile que les fichiers changés depuis la construction d'avant (cf. Bundler.loadDiskCache) */
   /** `--cache=verify` : la même construction, puis comparée à l'octet à une construction complète (cf. Bundler.verifyDiskCache) */
-  cache?: boolean | 'verify'
+  /** `--cache=rebuild` : le cache n'est pas lu, tout est recompilé, puis il est réécrit (cf. Bundler.loadDiskCache) */
+  cache?: boolean | 'verify' | 'rebuild'
   /** premier mot qui n'est ni une commande ni un drapeau : refusé par run(), jamais un build */
   unknownCommand?: string
 }
@@ -374,6 +375,8 @@ function parseArgs(argv: string[]): Args {
       args.cache = true
     } else if (a === '--cache=verify') {
       args.cache = 'verify'
+    } else if (a === '--cache=rebuild') {
+      args.cache = 'rebuild'
     } else if (a === '-h' || a === '--help') {
       args.help = true
     } else if (a === '-v' || a === '--version') {
@@ -476,7 +479,7 @@ async function run(argv: string[]): Promise<void> {
     // resolveBundlerOpts() (bundler/config.ts) : même piège structurel que le reste de ce
     // littéral (cf. commentaire ci-dessus).
     // `render` (bloc des pages, lu par le bundler pour le seul module d'hydratation) : idem.
-    : { sourceDir: undefined, outputDir: undefined, manifestPath: undefined, manifestExternal: undefined, stylesheetsDir: undefined, assetDirs: undefined, runtimeDir: undefined, urlPrefix: undefined, defaultScriptLang: undefined, templateLang: undefined, sigil: undefined, contextAlias: undefined, varPrefix: undefined, defaultTheme: undefined, preload: undefined, viewTransition: undefined, logLevel: undefined, messages: undefined, types: undefined, typesReport: undefined, derivedMode: undefined, reffetsMode: undefined, routesPreload: undefined, blocksPreload: undefined, proxy: undefined, responsiveFontSize: undefined, collections: undefined, effects: undefined, bundles: undefined, maxStateVars: undefined, a11y: undefined, ujsForm: undefined, lint: undefined, image: undefined, minify: 'auto' as const, devPort: undefined, devHost: undefined, runtime: undefined, css: undefined, js: undefined, csp: undefined, anchorHistory: undefined, sourceMap: undefined, i18n: undefined, render: undefined, prune: undefined }
+    : { sourceDir: undefined, outputDir: undefined, manifestPath: undefined, manifestExternal: undefined, stylesheetsDir: undefined, assetDirs: undefined, runtimeDir: undefined, urlPrefix: undefined, defaultScriptLang: undefined, templateLang: undefined, sigil: undefined, contextAlias: undefined, varPrefix: undefined, defaultTheme: undefined, preload: undefined, viewTransition: undefined, logLevel: undefined, messages: undefined, types: undefined, typesReport: undefined, derivedMode: undefined, reffetsMode: undefined, routesPreload: undefined, routesPreloadExcept: undefined, blocksPreload: undefined, proxy: undefined, responsiveFontSize: undefined, collections: undefined, effects: undefined, bundles: undefined, maxStateVars: undefined, a11y: undefined, ujsForm: undefined, lint: undefined, image: undefined, minify: 'auto' as const, devPort: undefined, devHost: undefined, runtime: undefined, css: undefined, js: undefined, csp: undefined, anchorHistory: undefined, sourceMap: undefined, i18n: undefined, render: undefined, prune: undefined }
   if (found) {
     console.log(t('cli.config-found', { dir: found.configDir }))
   }
@@ -593,6 +596,7 @@ async function run(argv: string[]): Promise<void> {
     derivedMode:       cfgOpts.derivedMode,
     reffetsMode:       cfgOpts.reffetsMode,
     routesPreload:     cfgOpts.routesPreload,
+    routesPreloadExcept: cfgOpts.routesPreloadExcept,
     blocksPreload:     cfgOpts.blocksPreload,
     proxy:             cfgOpts.proxy,
     responsiveFontSize: cfgOpts.responsiveFontSize,
@@ -665,9 +669,13 @@ async function run(argv: string[]): Promise<void> {
     // `mjs check --json` : toute la compilation dans le processus principal — ce qu'un fil d'exécution écrit à la console
     // arrive après coup, et la capture du document le manquerait
     inlineTranspileLimit: checkJson ? Number.POSITIVE_INFINITY : undefined,
-    // `mjs build --cache` : ce que la construction compile est gardé dans node_modules/.cache/mjs/build du projet
-    cache:             args.command === 'build' && args.cache !== undefined,
+    // `mjs build --cache` : ce que la construction compile est gardé dans node_modules/.cache/mjs/build du projet ; `--cache=rebuild` :
+    // rien n'en est lu, tout est recompilé, puis il est réécrit
+    cache:             args.command !== 'build' || args.cache === undefined ? false : args.cache === 'rebuild' ? 'rebuild' : true,
   })
+  // `mjs build` et `mjs check` : modules de script, classes et bibliothèques au fil principal, comme en 4.1.6 ; `mjs dev` les envoie au
+  // premier ouvrier (cf. Bundler.compileScriptModuleCold)
+  if (args.command === 'build' || args.command === 'check') bundler['inlineScriptModules'] = true
 
   // GARDE ÉCRITURE — `--output`/`--manifest`/défauts config : chemin résolu et
   // vérifié (plus proche ancêtre EXISTANT accessible en écriture) AVANT toute compilation, pour
@@ -776,8 +784,8 @@ async function run(argv: string[]): Promise<void> {
             manifestPath: args.manifest,
             env: envBuild,
             // `--cache` : quand le prérendu compile à part (`js: 'bundle'`, cf. `compiled` ci-dessous), sa compilation est servie par le
-            // même cache ; sous `--cache=verify` et en production, elle recompile tout
-            cache: args.cache === true && envBuild !== 'prod',
+            // même cache ; sous `--cache=rebuild`, elle le réécrit sans le lire ; sous `--cache=verify` et en production, elle recompile tout
+            cache: envBuild === 'prod' || (args.cache !== true && args.cache !== 'rebuild') ? false : args.cache,
             // la compilation que cette construction vient d'écrire (sous `--cache=verify`, celle qui fait foi) : les moteurs de rendu
             // rendent dessus sans recompiler le projet, sauf quand ils compileraient autre chose (cf. reusableCompile)
             compiled: baseStats ? { bundler: base, stats: baseStats } : undefined,

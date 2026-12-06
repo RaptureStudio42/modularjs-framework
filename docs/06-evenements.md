@@ -283,6 +283,8 @@ Le parent lit `e.data` (`row.id` ici), à l'identique de `µemit`. Les modificat
 
 Le parent écoute exactement comme pour `µemit` : `@status={…}`, charge utile dans `e.data`. `:emit.once.<nom>={valeur}` est la variante « une seule fois » : l'émission a lieu **au montage**, jamais ensuite, même si la valeur change plus tard.
 
+Une fonction émise qui écrit l'état du composant qui émet (`:emit.pick={-> $n = 1}`) le redessine quand le parent l'appelle, comme un gestionnaire. Ce qu'elle écrit par un `=` simple n'est pas une lecture : l'émission ne repart pas quand `$n` change.
+
 ```html
 <script>
   $id = crypto.randomUUID()

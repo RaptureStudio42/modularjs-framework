@@ -21,18 +21,22 @@
 //     processus principal » que le master emprunte sous le seuil de fichiers —
 //     une seule définition de l'appel à `transpile()` et de la projection du
 //     TranspileData.
+//   - Un module de script ou une classe (`{ type: 'script-module' }`) : la partie pure de
+//     sa compilation (pré-passe, Civet, analyses), aiguillée par `transpileFromMsg` vers
+//     `Bundler.scriptModuleFromMsg` ; ses effets reviennent avec le résultat.
 //
 // Gain mesuré attendu : ~2.4× sur build prod 474 fichiers (41.5s → ~17s).
 
 import { parentPort } from 'node:worker_threads'
 import { transpileFromMsg, type TranspileMsg } from './transpile-msg.js'
+import type { ScriptModuleMsg } from './index.js'
 import { t, setMessagesLang } from '../messages/index.js'
 
 if (!parentPort) {
   throw new Error(t('bundler.worker.parent-port-missing'))
 }
 
-parentPort.on('message', async (msg: TranspileMsg) => {
+parentPort.on('message', async (msg: TranspileMsg | ScriptModuleMsg) => {
   // vidage (cf. WorkerPool.flush) : une marque sur chacune des deux sorties de ce fil — elle y suit tout ce qu'il a déjà écrit, et le
   // pool, qui la voit passer, sait que ces lignes sont arrivées
   if ((msg as { type: string }).type === 'flush') {
@@ -41,9 +45,9 @@ parentPort.on('message', async (msg: TranspileMsg) => {
     process.stderr.write(mark)
     return
   }
-  if (msg.type !== 'transpile') {
+  if (msg.type !== 'transpile' && msg.type !== 'script-module') {
     parentPort!.postMessage({
-      id: msg.id,
+      id: (msg as { id: number }).id,
       ok: false,
       error: `Unknown message type: ${(msg as any).type}`,
     })

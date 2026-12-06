@@ -81,6 +81,7 @@ npx --no -- mjs dev --port 3939                     # dev + HMR
 
 - 📖 **[Référence du langage](./docs/)** — 38 sections : le langage (réactivité, blocs, bindings, événements, transitions, stores, contexte, router, cycle de vie, SSR, temps réel, navigation, i18n, pièges…), une fiche d'aide-mémoire condensée, et l'outillage — ligne de commande et configuration, harnais de test des applications, panneau d'inspection, images, application installable. Chaque page : référence dense + encarts dépliables *Pour débutants*.
 - 🎓 **[Tuto interactif](https://mjs.rapturestudio.fr/tuto)** — 144 leçons avec éditeur live (le parcours d'apprentissage pas-à-pas).
+- 📝 **[Journal des modifications](https://github.com/RaptureStudio42/modularjs-framework/blob/main/CHANGELOG.md)** — ce qui change à chaque version ; pour passer d'une version à la suivante, les guides de passage, livrés avec le paquet : [4.0 → 4.1](./UPGRADE-V4.0-TO-V4.1.md), [3.1 → 4.0](./UPGRADE-V3.1-TO-V4.0.md), [3.0 → 3.1](./UPGRADE-V3.0-TO-V3.1.md), [2.5 → 3.0](./UPGRADE-V2.5-TO-V3.0.md).
 
 ## Configuration — `mjs.config.json`
 
@@ -210,6 +211,7 @@ npx --no -- mjs dev --port 3939                # dev + HMR
 
 - 📖 **[Language reference](./docs/)** — 38 sections: the language (reactivity, blocks, bindings, events, transitions, stores, context, router, lifecycle, SSR, real-time, navigation, i18n, pitfalls…), a condensed cheat sheet, and the tooling — command line and configuration, app test harness, inspector panel, images, installable app. Each page: dense reference + collapsible *For beginners* boxes.
 - 🎓 **[Interactive tutorial](https://mjs.rapturestudio.fr/tuto?lang=en)** — 144 lessons with a live editor (a step-by-step learning path).
+- 📝 **[Changelog](https://github.com/RaptureStudio42/modularjs-framework/blob/main/CHANGELOG.md)** (in French) — what changes in each version; to move from one version to the next, the upgrade guides (in French), shipped with the package: [4.0 → 4.1](./UPGRADE-V4.0-TO-V4.1.md), [3.1 → 4.0](./UPGRADE-V3.1-TO-V4.0.md), [3.0 → 3.1](./UPGRADE-V3.0-TO-V3.1.md), [2.5 → 3.0](./UPGRADE-V2.5-TO-V3.0.md).
 
 ## Configuration — `mjs.config.json`
 

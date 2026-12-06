@@ -96,6 +96,8 @@ interface PendingTask {
   lost: number
   /** essais qui, commencés, ont dépassé le délai : dès le premier, plus jamais de repli (cf. giveUp) */
   overdue: number
+  /** réservée aux `only` premiers workers du pool (cf. submit) ; sans lui, à n'importe lequel */
+  only?: number
 }
 
 interface InFlightTask extends PendingTask {
@@ -278,8 +280,9 @@ export class WorkerPool {
     return handle
   }
 
-  /** Soumet un message au prochain worker libre. Retourne le résultat. */
-  submit<T = any>(msg: any): Promise<T> {
+  /** Soumet un message au prochain worker libre. Retourne le résultat. `only` : seuls les `only` premiers workers du pool le prennent —
+   *  une tâche dont la mémoire reste dans le worker qui l'a faite n'en grossit que ceux-là (cf. Bundler.compileScriptModuleCold) */
+  submit<T = any>(msg: any, only?: number): Promise<T> {
     if (this.terminated) {
       return Promise.reject(new Error(t('bundler.worker-pool.already-finished')))
     }
@@ -295,8 +298,8 @@ export class WorkerPool {
       return Promise.resolve().then(() => fallback(direct))
     }
     return new Promise<T>((resolve, reject) => {
-      const task = { msg: { ...msg, id: this.nextId++ }, resolve, reject, lost: 0, overdue: 0 }
-      const w    = this.idle.pop()
+      const task = { msg: { ...msg, id: this.nextId++ }, resolve, reject, lost: 0, overdue: 0, only }
+      const w    = this.takeIdle(task)
       if (w) {
         this.dispatch(w, task)
       } else {
@@ -360,7 +363,7 @@ export class WorkerPool {
     }
 
     // Worker libre : dispatch la prochaine tâche en queue ou retour en idle.
-    const next = this.queue.shift()
+    const next = this.takeQueued(w)
     if (next) {
       this.dispatch(w, next)
     } else {
@@ -407,7 +410,7 @@ export class WorkerPool {
       return
     }
     this.log(t('bundler.worker-pool.retry', { file: taskName(task.msg), reason: err.message }))
-    this.queue.unshift({ msg: task.msg, resolve: task.resolve, reject: task.reject, lost: task.lost + 1, overdue: task.overdue })
+    this.queue.unshift({ msg: task.msg, resolve: task.resolve, reject: task.reject, lost: task.lost + 1, overdue: task.overdue, only: task.only })
   }
 
   // tâche que plus aucun worker ne reprendra : le repli la fait (une ligne le dit), sinon elle est rejetée. Une tâche
@@ -437,12 +440,31 @@ export class WorkerPool {
   }
 
   private redispatchQueue(): void {
-    let w = this.idle.pop()
-    while (w && this.queue.length > 0) {
-      this.dispatch(w, this.queue.shift()!)
-      w = this.idle.pop()
+    for (const w of [...this.idle].reverse()) {
+      const next = this.takeQueued(w)
+      if (!next) continue
+      this.idle.splice(this.idle.indexOf(w), 1)
+      this.dispatch(w, next)
     }
-    if (w) this.idle.push(w)
+  }
+
+  // `w` peut prendre `task` : toute tâche, ou celle réservée aux `only` premiers workers du pool quand il en est (cf. submit)
+  private accepts(task: PendingTask, w: Worker): boolean {
+    return task.only === undefined || this.workers.indexOf(w) < task.only
+  }
+
+  // le worker libre qui prendra `task` : le dernier libéré parmi ceux qui l'acceptent, retiré des libres
+  private takeIdle(task: PendingTask): Worker | undefined {
+    for (let i = this.idle.length - 1; i >= 0; i--) {
+      if (this.accepts(task, this.idle[i])) return this.idle.splice(i, 1)[0]
+    }
+    return undefined
+  }
+
+  // la première tâche de la queue que `w` accepte de prendre, retirée de la queue ; une tâche réservée à d'autres workers y reste
+  private takeQueued(w: Worker): PendingTask | undefined {
+    const i = this.queue.findIndex(p => this.accepts(p, w))
+    return i < 0 ? undefined : this.queue.splice(i, 1)[0]
   }
 
   async terminate(): Promise<void> {

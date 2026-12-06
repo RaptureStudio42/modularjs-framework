@@ -237,6 +237,16 @@ Les pages d'une table de routes (bloc `<routes>` ou `@routes`) ne se chargent pa
 { "routes": { "preload": "on" } }
 ```
 
+Les sections de traduction d'une page préchargée au repos partent avec elle, sans rien changer à la page affichée ([29 · i18n](29-i18n.md)) : sa visite les trouve déjà là.
+
+Pour laisser des pages hors de ce préchargement — une administration que la plupart des comptes ne visitent jamais —, nommez-les dans `"preloadExcept"` :
+
+```json
+{ "routes": { "preload": "idle", "preloadExcept": ["admin-page", "admin-*"] } }
+```
+
+Chaque entrée est le nom d'un composant tel que la table l'écrit (le préfixe `mjs-` est permis, comme dans `bundles`), ou un préfixe suivi de `*` : `"admin-*"` prend `admin-page` et `admin-comptes` ; `"*"` seul les prend toutes, sans avertissement. Une page listée ne part qu'à sa première visite, ses sections de traduction avec elle, ou au survol d'un lien `:preload` qui la vise, sous `"idle"` comme sous `"on"`. Une entrée qu'aucune page d'aucune table ne prend est signalée par `mjs build` et `mjs check` : un avertissement, jamais une erreur ; dans le doute — une table calculée, qui ne se lit pas en entier à la construction —, le contrôle se tait, comme pour les liens morts. Une liste mal formée (autre chose qu'une liste de noms) est refusée à la lecture de la configuration.
+
 Une page dont le chargement au repos échoue ne dit rien et ne recharge jamais la page du navigateur : sa première visite la redemande, et une erreur éventuelle est dite à ce moment-là ; après une visite ratée, rien n'est redemandé au repos tant que vous restez sur la page ; la visite suivante la redemande. Un layout qui porte sa propre table ajoute ses pages à la file quand il est monté. La file laisse d'abord arriver la page affichée, son code et ses données : elle ne leur prend pas le réseau. Pendant le prérendu d'une page par le serveur, ces chargements ne partent pas : la page est prise sans eux.
 
 Une page visitée avant son tour se charge aussitôt, et l'ancienne page reste à l'écran jusqu'à ce que la suivante soit prête, 1,5 s au plus : la navigation se fait ensuite en entier, transition de vue comprise, de l'ancienne page à la nouvelle. Au-delà de 1,5 s, la navigation se fait sans attendre davantage et la vue reste vide le temps du chargement. Pendant l'attente, rien ne change pour l'ancienne page : `µ.url` (et donc `&id` et les autres paramètres) garde la route qu'elle affiche, et ses crochets `urlChange` ne sont pas encore appelés. La barre d'adresse, elle, montre déjà la nouvelle adresse (après un clic sur un lien, `µ.Router.to()`, un retour ou une avance du navigateur) : un retour du navigateur pendant l'attente revient à la page affichée. Une navigation demandée pendant l'attente l'emporte : la page attendue n'est jamais montée. Une navigation demandée pendant qu'une autre appelle ses crochets `urlChange` (une garde qui renvoie vers la page de connexion) se fait aussitôt, sans attente. Une page qui porte elle-même une table de routes (un layout) est attendue, mais les pages de sa table, connues seulement quand elle est montée, ne le sont pas : si l'une d'elles n'est pas encore chargée, elle s'affiche à son arrivée, dans une vue vide jusque-là. Sous `"on"` aussi : les pages y partent toutes à l'ouverture, une page visitée avant l'arrivée de son code est attendue de même.

@@ -17,7 +17,7 @@ import type { LinkSeen, ProjectTagSeen, TagRef, Attr, MixedLine } from '../parse
 import { state, reset, getEffectVars, registerEffect } from './state.js'
 import type { EventRoute } from './state.js'
 import { cleanTemplateExpr, freeIdentifiers, decodeHtmlEntities, runesAwait, readsMuPending, setTemplateLocals } from './utils.js'
-import { dispatchAttribute, detectFilteredPattern, isRawExpr, branchText, writeRawHtml, followedByBlock, keptValues, currentBranch, refuseOldTransitions, handlerCode, MJS_BOOLEAN_PROPS, SELECT_VALUE_DEFER_PREFIX, type AttrCtx } from './attributes/index.js'
+import { dispatchAttribute, functionWrites, detectFilteredPattern, isRawExpr, branchText, writeRawHtml, followedByBlock, keptValues, currentBranch, refuseOldTransitions, handlerCode, MJS_BOOLEAN_PROPS, SELECT_VALUE_DEFER_PREFIX, type AttrCtx } from './attributes/index.js'
 import { generateCreateFnBody, SVG_NS, MATH_NS, lineMark, retainRootLines } from './paths.js'
 import { expressionEnd, MU_T_OR_LANG_RE } from '../sigils.js'
 import { t } from '../messages/index.js'
@@ -1936,11 +1936,12 @@ export function compileConst(node: Node, ctx: Ctx): string {
   // rester local, sous peine d'écrire dans la variable du script en croyant toucher celle-ci
   if (name) state.templateLocals.add(name)
   const rawExpr = (node.expr ?? '').toString()
-  // Site EXPR (expression {const NOM = EXPR}).
-  const jsExpr = cleanTemplateExpr(rawExpr, state.externalVars, state.moduleName)
+  // Site EXPR (expression {const NOM = EXPR}) ; une écriture de l'état dans une fonction qu'il range redessine, et n'est pas une lecture
+  // (cf. functionWrites)
+  const jsExpr = functionWrites(cleanTemplateExpr(rawExpr, state.externalVars, state.moduleName))
 
   // Les vars de l'EXPR pilotent un recalcul → structurel (re-joue le `{for}`).
-  for (const v of getEffectVars(rawExpr)) state.structVars.add(v)
+  for (const v of getEffectVars(rawExpr, false, false, true)) state.structVars.add(v)
 
   if (ctx.loops.length > 0 || ctx.type === 'await') {
     // Dans un `{for}` (ou une branche `{await}` : corps construit puis updates

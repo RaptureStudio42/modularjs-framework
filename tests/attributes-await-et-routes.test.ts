@@ -225,7 +225,7 @@ describe('routes empilées, filtre XSS et prop composant en branche {await}', fu
   })
 
   describe('{await} : prop dynamique d\'un COMPOSANT perdue', () => {
-    it('le JS émis contient l\'appel _set(\'item\', …) DANS la createFn de la branche success', async () => {
+    it('le JS émis pose la prop item (µ._mjs_prop) DANS la createFn de la branche success', async () => {
       const src = [
         '<script>',
         '$p = Promise.resolve({ id: 42 })',
@@ -235,7 +235,8 @@ describe('routes empilées, filtre XSS et prop composant en branche {await}', fu
       const { output } = await transpile(src, { moduleName: 'g3a' })
       const successIdx = output.indexOf('(d) => {')
       assert.notEqual(successIdx, -1, 'la branche success doit être générée')
-      assert.match(output.slice(successIdx), /_set\('item'/, 'AVANT le fix : rien n\'était émis pour une prop de composant dynamique en branche {await} — `item` disparaissait en silence')
+      // la prop passe par µ._mjs_prop (µ._mjs_pend tant que l'enfant n'est pas défini), plus par un appel _set direct
+      assert.match(output.slice(successIdx), /µ\._mjs_prop\(_mjs_node, 'item', d\)/, 'AVANT le fix : rien n\'était émis pour une prop de composant dynamique en branche {await} — `item` disparaissait en silence')
     })
 
     it('happy-dom : un <mjs-card> enfant reçoit bien la prop `item` après résolution', async () => {

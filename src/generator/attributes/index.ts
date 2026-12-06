@@ -18,6 +18,7 @@
 
 import { MJS_BOOLEAN_PROPS, written, shownName, oldWordOf, wordForm } from '../../parser/mjs-words.js'
 import * as acorn from 'acorn'
+import * as walk from 'acorn-walk'
 import { state, getEffectVars, registerEffect } from '../state.js'
 import { typedLine, printDiagnostic } from '../../diagnostics.js'
 import { MU_T_OR_LANG_RE } from '../../sigils.js'
@@ -195,7 +196,7 @@ function constVars(env: ScopeEnv, code: string): string[] {
   // la valeur d'un `{await … keep}` et son `µpending` changent sous la branche affichée : leur nom (`cle`) se suit comme une variable
   scope.forEach((e, i) => {
     if (!retainedMask[i]) return
-    if (e.kind === 'const') for (const v of getEffectVars(e.raw)) vars.add(v)
+    if (e.kind === 'const') for (const v of getEffectVars(e.raw, false, false, true)) vars.add(v)
     else if (e.kind === 'await' && e.key) vars.add(e.key)
   })
   return [...vars]
@@ -432,6 +433,8 @@ const COMPONENT_GLOBAL_ATTR = /^(?:id|class|title|role|hidden|tabindex|lang|dir|
  * valeur calculée une fois et notée avant de partir ; `null` en production, où rien n'est noté. `toggles` : les jetons des bascules `@class{…}`
  * de la balise, que la première écriture de sa classe garde (cf. writeEnd) */
 function componentLogic(attrName: string, prop: string, pendProp: string, jsVar: string, received: string | null, toggles = '', mask = 0): string {
+  // une écriture de l'état dans une fonction confiée à la prop (`onPick={(v) -> $n = v}`) redessine, comme dans un gestionnaire (cf. functionWrites)
+  jsVar = functionWrites(jsVar)
   // prop qui lit la ligne d'une liste à clé : le masque des boucles lues, dernier argument (cf. keyedLineMask) ; aucun sinon, code d'avant
   const m  = mask ? `, ${mask}` : ''
   const pm = mask ? `, 0, ${mask}` : ''
@@ -690,12 +693,13 @@ function spread(env: AttrCtx): AttrResult {
 // Dynamic : attr={$expr}
 // ============================================================================
 function dynamic(env: AttrCtx): AttrResult {
-  const vars = getEffectVars(env.attr.expr ?? '')
+  const isWc = (env.node.name ?? '').includes('-')
+  // prop d'un composant : ce qu'une fonction qu'elle confie écrit par un `=` simple n'est pas une lecture (cf. componentLogic)
+  const vars = getEffectVars(env.attr.expr ?? '', false, false, isWc)
   // Site EXPR (valeur d'attribut attr={$expr}).
   const jsVar = cleanTemplateExpr(env.attr.expr ?? '', env.compiler.externalVars, env.compiler.moduleName)
   const id = env.id ?? `a${++state.counter}`
   const attrName = env.attrName ?? ''
-  const isWc = (env.node.name ?? '').includes('-')
   // la prop d'un composant `mjs-…` porte le nom que la forme en dur obtient (cf. propName) ; `data-*` et `aria-*` gardent le nom écrit
   const prop = isComponent(env.node) ? propName(attrName) : attrName
   // en attente : une balise que le manifeste dit tierce reçoit le nom écrit, que son auteur lit tel quel
@@ -3623,6 +3627,46 @@ function attachAsArrow(js: string, attrName: string): string {
   throw new Error(t('generator.attach-body-unreadable', { attrName: shownName(attrName) }))
 }
 
+// écriture de l'état dans une fonction que confie l'expression : celle qu'une attache confie (`µLayer.hold(_node, () => $open = false)`, la
+// fabrique `(el) -> …`, son nettoyage), celle que reçoit la prop d'un composant (`onPick={(v) -> $n = v}`), celle qu'émet `:emit`, celle que
+// range un `{const}` du rendu — la même réécriture que dans un gestionnaire, comme le rappel de transition (`µ._set`, chemin profond,
+// magasin) : la fonction tourne plus tard, son écriture redessine. Une écriture faite par l'expression elle-même, hors de toute fonction
+// (`:attach={ $x = 1 }`, `{const x = $n = 1}`), reste telle qu'écrite : elle tourne pendant la pose ou le rendu, que `µ._set` relancerait,
+// sans fin pour `$x++` ou un objet neuf. Le texte rendu ne sert qu'à l'exécution : mode, suivi et noms lus se lisent sur l'autre. Un texte
+// que la lecture refuse reste tel qu'écrit
+export function functionWrites(js: string): string {
+  if (!js.includes('$') && !js.includes('µ.store')) return js
+  // lu comme attachAsArrow l'a lu : une expression (entre parenthèses, un caractère de décalage) ou des instructions
+  const shift = singleExpression(js) ? 1 : 0
+  let ast: any
+  try {
+    ast = shift === 1 ? acorn.parse(`(${js}\n)`, { ecmaVersion: 'latest', sourceType: 'module' }) : acorn.parse(js, { ecmaVersion: 'latest', sourceType: 'module', allowReturnOutsideFunction: true })
+  }
+  catch {
+    return js
+  }
+  // fonctions du premier rang : une fonction imbriquée est réécrite avec celle qui la contient. Méthode d'un objet ou d'une classe
+  // (`{ close() { … } }`, accesseur compris) : son texte commence à ses parenthèses, il se relit dans un objet
+  const fns: { node: any, method: boolean }[] = []
+  const method = (node: any, st: any, c: any) => {
+    if (node.computed) c(node.key, st, 'Expression')
+    if (node.type === 'MethodDefinition' || node.method || node.kind !== 'init') fns.push({ node: node.value, method: true })
+    else if (node.value) c(node.value, st, 'Expression')
+  }
+  walk.recursive(ast, null, { Function(node: any) { fns.push({ node, method: false }) }, Property: method, MethodDefinition: method })
+  let out = js
+  // de la dernière à la première : les positions de celles d'avant restent justes
+  for (const fn of fns.sort((a, b) => b.node.start - a.node.start)) {
+    const from    = fn.node.start - shift
+    const to      = fn.node.end - shift
+    // entre parenthèses, une `function` sans nom se lit en expression
+    const [open, close] = fn.method ? ['({ _mjs_m', ' })'] : ['(', ')']
+    const written       = applyPathTrackingMapped(transformReactiveWrites(open + out.slice(from, to) + close), { withoutProxy: state.withoutProxy }).code
+    out = out.slice(0, from) + written.slice(open.length, -close.length) + out.slice(to)
+  }
+  return out
+}
+
 function bindingAttach(env: AttrCtx): AttrResult {
   // seul modificateur : `.once`, la fabrique est appelée une fois par balise, jamais rejouée
   const modifiers = (env.attrName ?? '').split('.').slice(1)
@@ -3656,9 +3700,11 @@ function bindingAttach(env: AttrCtx): AttrResult {
   const isDirect = readsEl || /\b_node\b/.test(jsFunc)
   const mode     = isDirect ? 'direct' : 'factory'
 
+  // ce que les fonctions de l'attache écrivent redessine (cf. functionWrites) ; mode, suivi et `el` restent lus sur jsFunc
+  const jsRun    = functionWrites(jsFunc)
   const evalBody = mode === 'factory'
-    ? `const _mjs_setup = ${jsFunc}; _mjs_clean = (typeof _mjs_setup === 'function') ? _mjs_setup(_node) : null;`
-    : `${readsEl ? 'const el = _node; ' : ''}_mjs_clean = ${jsFunc};`
+    ? `const _mjs_setup = ${jsRun}; _mjs_clean = (typeof _mjs_setup === 'function') ? _mjs_setup(_node) : null;`
+    : `${readsEl ? 'const el = _node; ' : ''}_mjs_clean = ${jsRun};`
   // passage de l'attache (`µ._mjs_attPass` : la balise) : une minuterie posée pendant sa partie synchrone lui appartient
   // (runtime/mjs_every.ts) et s'arrête au détachement, avec le nettoyage de l'attache — la prochaine attache en pose une neuve.
   // Appel optionnel (`?.(`) : le module des minuteries n'est au cœur que si l'appli en pose une, et lui seul pose `_node._mjs_mt` ;
@@ -3774,8 +3820,10 @@ function bindingEmit(env: AttrCtx): AttrResult {
   // bindingDimensions (~ligne 624). Zéro mécanisme d'abonnement/désabonnement
   // à écrire : la forme réactive et `.once` partagent EXACTEMENT le même
   // branchement ci-dessous, seul `vars` diffère.
-  const vars = isOnce ? [] : getEffectVars(rawExpr)
-  const code = `this._mjs_emit('${eventName}', ${jsVal});`
+  // une écriture de l'état dans une fonction émise (`:emit.pick={-> $n = 1}`) redessine, comme dans un gestionnaire, et n'est pas une
+  // lecture (cf. functionWrites)
+  const vars = isOnce ? [] : getEffectVars(rawExpr, false, false, true)
+  const code = `this._mjs_emit('${eventName}', ${functionWrites(jsVal)});`
 
   if (env.ctx.type === 'root') {
     // `pushUpdate` (PAS le garde `if (vars.length > 0)` de bindingAttach) :
